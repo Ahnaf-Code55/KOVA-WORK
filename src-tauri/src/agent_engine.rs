@@ -4858,20 +4858,14 @@ fn record_event_seq(slot: Option<&AtomicI64>, seq: i64) {
 
 fn friendly_http_error(code: i32, stderr: &str) -> String {
     if code == 28 {
-<<<<<<< HEAD
-        return format!(
-            "Model stream timed out: no data received for {HTTP_STREAM_IDLE_SECS}s (stalled connection). Retry, or pick another model."
-        );
-=======
         let lower = stderr.to_ascii_lowercase();
-        if lower.contains("connect") {
-            return "Model turn timed out connecting to the provider (10s). Check your network or endpoint URL.".into();
+        if lower.contains("connection timed out") || lower.contains("failed to connect") {
+            return "Model request timed out connecting to the provider. Check your network or endpoint URL.".into();
         }
-        if lower.contains("speed") || lower.contains("stalled") {
-            return "Model turn stalled: no data received for 20s. Retry or switch models.".into();
+        if lower.contains("speed") || lower.contains("stalled") || lower.contains("too slow") {
+            return format!("Model stream stalled: no data received for {HTTP_STREAM_IDLE_SECS}s. Retry or switch models.");
         }
-        return format!("Model turn timed out after {HTTP_TURN_TIMEOUT_SECS}s");
->>>>>>> e415fe2fa (fix(desktop): intended server + discovered tools; distinguish curl timeouts (#292/#291))
+        return "Model request timed out. Retry or switch models.".into();
     }
     let trimmed = stderr.trim();
     if code == 22 {
@@ -7514,10 +7508,9 @@ mod tests {
             friendly_http_error(22, "curl: (22) The requested URL returned error: 401")
                 .contains("Secret vault")
         );
-        // Streaming turns are no longer capped at a fixed 90s total deadline;
-        // the code-28 message must point at a stalled connection instead.
         assert!(friendly_http_error(28, "").contains("timed out"));
-        assert!(friendly_http_error(28, "").contains("stalled"));
+        assert!(friendly_http_error(28, "Connection timed out").contains("connecting"));
+        assert!(friendly_http_error(28, "Operation too slow").contains("stalled"));
         let _ = fs::remove_dir_all(&repo);
     }
 
