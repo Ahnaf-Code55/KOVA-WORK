@@ -441,3 +441,15 @@
 .rail-pages { display: flex; flex-direction: column; align-items: center; gap: 3px; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 .app-rail .rail-pages button { flex: none; height: 34px; width: 36px; }
 .app-rail .rail-pages button[aria-current=page] { background: var(--shell-active); color: var(--shell-ink); }
+
+#kova-prompt-approval {
+  width: 100%;
+  flex: none;
+}
+#kova-prompt-approval:empty {
+  display: none;
+}
+#kova-prompt-approval .kova-trust-card {
+  max-width: none;
+  margin: 0;
+}

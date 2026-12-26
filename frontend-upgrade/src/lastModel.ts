@@ -6,6 +6,10 @@ export const RECENT_MODELS_STORAGE_KEY = 'kova-recent-models';
 export const CLI_PROVIDER_IDS = ['claude-sub', 'codex-sub', 'gemini-sub', 'opencode-sub'] as const;
 export type CliProviderId = (typeof CLI_PROVIDER_IDS)[number];
 
+export function isOpenCodeFreeModel(provider: string, model: string): boolean {
+  return provider === 'opencode-sub' && /^opencode\/(?:big-pickle|[a-zA-Z0-9._:+-]+-free)$/.test(model);
+}
+
 export interface LastModelSelection {
   modelKey: string;
   name: string;
@@ -179,4 +183,20 @@ export function selectionFromPromptModel(
     label: name,
     ...(group ? { group } : {}),
   };
+}
+
+export function modelEfforts(key: string): string[] {
+  const [provider, model] = key.toLowerCase().split('::');
+  if (provider === 'anthropic-api' && ['claude-sonnet-4-6', 'claude-opus-4-6'].includes(model)) {
+    return ['Auto', 'Low', 'Medium', 'High', 'Max'];
+  }
+  if (provider === 'gemini-api' && ['gemini-2.5-pro', 'gemini-2.5-flash'].includes(model)) {
+    return ['Auto', 'Low', 'Medium', 'High'];
+  }
+  if (provider !== 'openai-api') return [];
+  if (['gpt-5', 'gpt-5-mini', 'gpt-5-nano'].includes(model)) return ['Auto', 'Minimal', 'Low', 'Medium', 'High'];
+  if (['o3', 'o4-mini', 'o1'].includes(model)) {
+    return ['Auto', 'Low', 'Medium', 'High'];
+  }
+  return [];
 }

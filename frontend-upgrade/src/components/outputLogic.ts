@@ -52,6 +52,15 @@ export type KovaUiSpec =
 
 export type DiffLine = { kind: 'same' | 'add' | 'del'; text: string };
 
+export function searchActivity(summary = ''): string | null {
+  if (!/^(rg|grep)(\s|$)/.test(summary)) return null;
+  const args = summary.replace(/^(rg|grep)\s*/, '');
+  const words = args.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+  const query = words.find(word => !word.startsWith('-'));
+  if (!query) return 'files';
+  return query.replace(/^['"]|['"]$/g, '').replace(/\|/g, ' and ').slice(0, 100);
+}
+
 /**
  * Distinct KOVA craft/precision thinking verbs (avoids cliché novelty words).
  */
@@ -204,22 +213,18 @@ export function parseMarkdownBlocks(input: string): MdBlock[] {
  * Separates optional `<think>...</think>` reasoning text from the visible answer.
  */
 export function extractThinkingAndText(raw: string): { thinking: string; body: string } {
-  const thinkParts: string[] = [];
-  let body = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
-    const clean = inner.trim();
-    if (clean) thinkParts.push(clean);
+  const parts: string[] = [];
+  let body = raw.replace(/<(think|plan)>([\s\S]*?)<\/\1>/gi, (_match, _tag: string, inner: string) => {
+    if (inner.trim()) parts.push(inner.trim());
     return '';
   });
-  const openIdx = body.search(/<think>/i);
-  if (openIdx >= 0) {
-    const partial = body.slice(openIdx + 7).trim();
-    if (partial) thinkParts.push(partial);
-    body = body.slice(0, openIdx);
+  const open = /<(think|plan)>/i.exec(body);
+  if (open) {
+    const partial = body.slice(open.index + open[0].length).trim();
+    if (partial) parts.push(partial);
+    body = body.slice(0, open.index);
   }
-  return {
-    thinking: thinkParts.join('\n\n'),
-    body: body.trimStart(),
-  };
+  return { thinking: parts.join('\n\n'), body: body.trimStart() };
 }
 
 function asStr(v: unknown, max = 300): string | null {

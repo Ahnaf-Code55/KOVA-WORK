@@ -9,7 +9,7 @@ import {
 
 test('capabilities defaults cover every toggleable feature and tool access modes', () => {
   const defs = defaultCapabilities();
-  assert.equal(defs.toolAccess, 'always');
+  assert.equal(defs.toolAccess, 'auto');
   assert.deepEqual(
     TOOL_ACCESS_OPTIONS.map(o => o.id),
     ['auto', 'on_demand', 'always'],

@@ -1,3 +1,4 @@
+import { modelEfforts } from './lastModel';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
@@ -141,13 +142,11 @@ const ENGINE_CATALOG_MODELS: PromptBarModel[] = [
   { key: 'tokenharbor-api::gpt-4.1', name: 'GPT-4.1', group: 'Token Harbor', tier: 'Medium' },
   { key: 'gemini-api::gemini-2.5-flash', name: 'Gemini 2.5 Flash', group: 'Google Gemini', tier: 'Low' },
   { key: 'gemini-api::gemini-2.5-pro', name: 'Gemini 2.5 Pro', group: 'Google Gemini', tier: 'High' },
-  { key: 'opencode-zen::x-preview-f-free', name: 'Auto Free', group: 'OpenCode Zen', free: true },
-  { key: 'opencode-zen::nemotron-3-ultra-free', name: 'Nemotron 3 Ultra', group: 'OpenCode Zen', tier: 'Low', free: true },
   { key: 'anthropic-api::claude-sonnet-4', name: 'Claude Sonnet 4', group: 'Anthropic', tier: 'Medium' },
   { key: 'openai-api::gpt-4.1', name: 'GPT-4.1', group: 'OpenAI', tier: 'Medium' },
   ...PREVIEW_PROVIDERS
     .filter(p => (p.authMethod === 'api_key' || p.authMethod === 'local')
-      && !['opencode-zen', 'openrouter-api', 'kilocode-api', 'tokenharbor-api', 'anthropic-api', 'openai-api', 'gemini-api'].includes(p.id))
+      && !['opencode-zen', 'opencode-go', 'openrouter-api', 'kilocode-api', 'tokenharbor-api', 'anthropic-api', 'openai-api', 'gemini-api'].includes(p.id))
     .map(p => ({
       key: `${p.id}::${p.modelHint ?? ''}`,
       name: p.modelHint ?? p.label,
@@ -222,7 +221,7 @@ export default function HomeComposer({
   externalBusy?: boolean;
   onExternalStop?: () => void;
   capabilities?: CapabilitiesState;
-  onStartSession?: (message: string) => void;
+  onStartSession?: (message: string, effort?: string) => void;
   onOpenWorkbench?: (tab: WorkbenchTab) => void;
   onNewSession?: () => void;
   onClearSession?: () => void;
@@ -314,6 +313,17 @@ export default function HomeComposer({
     };
   }, [available]);
 
+  useEffect(() => {
+    if (!savedModel || savedModel.engineProviderId !== 'opencode-zen') return;
+    const cliModel = liveModels.find(m => m.key === `opencode-sub::opencode/${savedModel.engineModel}`);
+    if (!cliModel) return;
+    const next = selectionFromPromptModel(cliModel, savedModel, 'OpenCode CLI');
+    if (next) {
+      onPersistModel?.(next);
+      onEngineSelect?.(next.engineProviderId, next.engineModel, next.label);
+    }
+  }, [liveModels, savedModel, onPersistModel, onEngineSelect]);
+
   async function chooseFolder() {
     if (!available) {
       setNotice('Open the KOVA desktop app to select a local folder with your OS file manager.');
@@ -359,11 +369,13 @@ export default function HomeComposer({
     for (const m of [...liveModels, ...ENGINE_CATALOG_MODELS, ...savedFallback]) {
       if (seen.has(m.key)) continue;
       seen.add(m.key);
-      out.push({ ...m, execution: 'tools' });
+      out.push(m.key.startsWith('opencode-sub::opencode/')
+        ? { ...m, execution: 'direct' }
+        : { ...m, execution: 'tools' });
     }
     return out;
   }, [liveModels, savedModel]);
-  const promptModels = [...mergedCatalog, ...directModels];
+  const promptModels = [...mergedCatalog, ...directModels].map(m => ({ ...m, efforts: modelEfforts(m.key) }));
   const selectedModelKey = defaultModelKey ?? savedModel?.modelKey ?? DEFAULT_LAST_MODEL.modelKey;
   const selectedDirectRoute = available
     ? enabledRoutes.find(route => route.id === selectedModelKey)
@@ -376,6 +388,7 @@ export default function HomeComposer({
       ?? promptModels.find(m => m.execution === 'tools' && m.key === DEFAULT_LAST_MODEL.modelKey)
       ?? promptModels.find(m => m.execution === 'tools');
   }, [promptModels, savedModel]);
+
   const activeRunId = run && !run.done ? run.runId : null;
   const running = Boolean(run && !run.done);
 
@@ -579,6 +592,16 @@ export default function HomeComposer({
     }
   }
 
+  useEffect(() => {
+    if (!externalBusy && !running && !cancelling) return;
+    const interrupt = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (!externalBusy) void cancelRun();
+    };
+    window.addEventListener('keydown', interrupt);
+    return () => window.removeEventListener('keydown', interrupt);
+  });
+
   async function cancelRun() {
     const current = runRef.current;
     if (!available || !current || current.done || cancelling) return;
@@ -727,7 +750,7 @@ export default function HomeComposer({
     for (const name of attachments) contents.current.delete(name);
     setNotice('');
     if (onStartSession) {
-      onStartSession(message);
+      onStartSession(message, effort);
       setDraft('');
       return true;
     }
@@ -740,9 +763,15 @@ export default function HomeComposer({
     <input ref={file} type="file" accept="text/*,.md,.json,.csv,.ts,.tsx,.js,.py,.yaml,.yml" hidden
       onChange={event => { void readFile(event.target.files?.[0]); event.target.value = ''; }} />
     <PromptBar value={draft} onChange={setDraft} placeholder="How can I help you today?"
-      sources={sources} commands={visibleCommands} models={promptModels} defaultModel={defaultModelKey ?? savedModel?.modelKey ?? DEFAULT_LAST_MODEL.modelKey} efforts={enabledRoutes.length > 0 ? ['Low', 'Medium', 'High', 'Extra', 'Max'] : []}
+      sources={sources} commands={visibleCommands} models={promptModels} defaultModel={defaultModelKey ?? savedModel?.modelKey ?? DEFAULT_LAST_MODEL.modelKey}
       busy={running || cancelling || externalBusy}
       onSend={(text, detail) => send(text, detail.attachments, detail.model, detail.effort)}
+      onQueue={externalBusy ? (text, detail) => send(text, detail.attachments, detail.model, detail.effort) : undefined}
+      onSteer={externalBusy ? (text, detail) => {
+        const accepted = send(text, detail.attachments, detail.model, detail.effort);
+        if (accepted) onExternalStop?.();
+        return accepted;
+      } : undefined}
       onCommandSelect={cmd => executeSlashCommand(cmd.name)}
       onStop={() => {
         if (running || cancelling) void cancelRun();

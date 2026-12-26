@@ -36,7 +36,7 @@ test('PromptBar uses searchable grouped model picker and Context Box holds Engin
   const statusPanel = readFileSync(join(root, 'src/KovaStatusPanel.tsx'), 'utf8');
   const main = readFileSync(join(root, 'src/main.tsx'), 'utf8');
   assert.match(composer, /ENGINE_CATALOG_MODELS/);
-  assert.match(composer, /opencode-zen::x-preview-f-free/);
+  assert.doesNotMatch(composer, /opencode-zen::x-preview-f-free/);
   assert.doesNotMatch(composer, /name:\s*'Claude CLI'/);
   assert.match(promptBar, /Search models/);
   assert.match(promptBar, /'Recent'/);

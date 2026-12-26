@@ -125,3 +125,8 @@ test('KOVA thinking verbs are distinct, non-empty, and rotate cleanly', () => {
   assert.equal(pickThinkingVerb(0), KOVA_THINKING_VERBS[0]);
   assert.equal(pickThinkingVerb(KOVA_THINKING_VERBS.length), KOVA_THINKING_VERBS[0]);
 });
+
+test('public plans are separated from streaming and completed answers', () => {
+  assert.deepEqual(extractThinkingAndText('<plan>Check sources'), { thinking: 'Check sources', body: '' });
+  assert.deepEqual(extractThinkingAndText('<plan>Check sources</plan>\nAnswer'), { thinking: 'Check sources', body: 'Answer' });
+});

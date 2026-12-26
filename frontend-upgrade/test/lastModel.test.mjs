@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_LAST_MODEL,
+  isOpenCodeFreeModel,
   LAST_MODEL_STORAGE_KEY,
   RECENT_MODELS_STORAGE_KEY,
   loadLastModel,
@@ -10,6 +11,13 @@ import {
   saveLastModel,
   selectionFromPromptModel,
 } from '../src/lastModel.ts';
+
+test('OpenCode free models route through the OpenCode CLI only', () => {
+  assert.equal(isOpenCodeFreeModel('opencode-sub', 'opencode/big-pickle'), true);
+  assert.equal(isOpenCodeFreeModel('opencode-sub', 'opencode/flint-v1.1-free'), true);
+  assert.equal(isOpenCodeFreeModel('opencode-zen', 'opencode/flint-v1.1-free'), false);
+  assert.equal(isOpenCodeFreeModel('opencode-sub', 'opencode/paid'), false);
+});
 
 function memoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));

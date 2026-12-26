@@ -6,11 +6,13 @@ export { KOVA_THINKING_VERBS, pickThinkingVerb } from './outputLogic.ts';
 export function KovaThinking({
   startedAt,
   label,
+  activity,
   compact = false,
   onStop,
 }: {
   startedAt?: number;
   label?: string;
+  activity?: string;
   compact?: boolean;
   onStop?: () => void;
 }) {
@@ -33,6 +35,13 @@ export function KovaThinking({
   }, [startedAt]);
 
   const verb = pickThinkingVerb(verbTick);
+
+  if (activity) return (
+    <div className="kova-thinking kova-thinking-activity" role="status">
+      <span>{activity}</span>
+      {onStop && <button type="button" className="kova-thinking-stop" onClick={onStop}>Stop</button>}
+    </div>
+  );
 
   return (
     <div
