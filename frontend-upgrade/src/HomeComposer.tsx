@@ -20,6 +20,7 @@ import {
 import PromptBar, { type PromptBarCommand, type PromptBarModel, type PromptBarSource } from './components/PromptBar';
 import { expandAtMentions, splitSlashCommand } from './promptTokens';
 import { PREVIEW_PROVIDERS } from './providersCatalog';
+import { PROVIDERS_CHANGED_EVENT } from './connectProviderLogic';
 import { DEFAULT_LAST_MODEL, selectionFromPromptModel, type LastModelSelection } from './lastModel';
 import { TRUSTED_REPOS_CHANGED_EVENT, loadLastFolder, pickAndTrustFolder } from './pickFolder';
 import type { CapabilitiesState } from './capabilities';
@@ -66,10 +67,11 @@ type SpeechWindow = Window & {
 type SlashAction =
   | { kind: 'nav'; page: string; description: string }
   | { kind: 'workbench'; tab: WorkbenchTab; description: string }
-  | { kind: 'action'; id: 'hidebot' | 'new' | 'clear' | 'compact' | 'help' | 'search'; description: string };
+  | { kind: 'action'; id: 'hidebot' | 'new' | 'clear' | 'compact' | 'help' | 'search' | 'connect'; description: string };
 
 const SLASH_COMMANDS: ReadonlyArray<{ cmd: string; target: SlashAction }> = [
   // Right workbench tools
+  { cmd: '/connect', target: { kind: 'action', id: 'connect', description: 'Connect a provider API key to Vault' } },
   { cmd: '/kits', target: { kind: 'workbench', tab: 'kits', description: 'Open Kits panel (Artifacts)' } },
   { cmd: '/browser', target: { kind: 'workbench', tab: 'browser', description: 'Open built-in Browser pane' } },
   { cmd: '/term', target: { kind: 'workbench', tab: 'terminal', description: 'Open right-side Terminal pane' } },
@@ -202,6 +204,7 @@ export default function HomeComposer({
   onCompactSession,
   onOpenShortcuts,
   onOpenPalette,
+  onOpenConnect,
 }: {
   draft: string;
   setDraft: (value: string) => void;
@@ -228,6 +231,7 @@ export default function HomeComposer({
   onCompactSession?: () => void;
   onOpenShortcuts?: () => void;
   onOpenPalette?: () => void;
+  onOpenConnect?: (initialQuery?: string) => void;
 }) {
   const available = isTauri();
   const file = useRef<HTMLInputElement>(null);
@@ -464,26 +468,33 @@ export default function HomeComposer({
   useEffect(() => {
     if (!available) return;
     let active = true;
-    setModelsStatus('Loading models…');
-    invoke<Array<{ providerId: string; providerLabel: string; id: string; name: string; free: boolean }>>('providers_fetch_models')
-      .then(items => {
-        if (!active) return;
-        if (Array.isArray(items) && items.length > 0) {
-          setLiveModels(items.map(m => ({
-            key: `${m.providerId}::${m.id}`,
-            name: m.name,
-            group: m.providerLabel,
-            free: m.free,
-          })));
-          setModelsStatus('');
-        } else {
-          setModelsStatus('No live models returned — check API keys in Settings → Providers.');
-        }
-      })
-      .catch(() => {
-        if (active) setModelsStatus('');
-      });
-    return () => { active = false; };
+    const fetchModels = () => {
+      setModelsStatus('Loading models…');
+      invoke<Array<{ providerId: string; providerLabel: string; id: string; name: string; free: boolean }>>('providers_fetch_models')
+        .then(items => {
+          if (!active) return;
+          if (Array.isArray(items) && items.length > 0) {
+            setLiveModels(items.map(m => ({
+              key: `${m.providerId}::${m.id}`,
+              name: m.name,
+              group: m.providerLabel,
+              free: m.free,
+            })));
+            setModelsStatus('');
+          } else {
+            setModelsStatus('No live models returned — check API keys in Settings → Providers.');
+          }
+        })
+        .catch(() => {
+          if (active) setModelsStatus('');
+        });
+    };
+    fetchModels();
+    window.addEventListener(PROVIDERS_CHANGED_EVENT, fetchModels);
+    return () => {
+      active = false;
+      window.removeEventListener(PROVIDERS_CHANGED_EVENT, fetchModels);
+    };
   }, [available]);
 
   useEffect(() => {
@@ -666,7 +677,7 @@ export default function HomeComposer({
     });
   }
 
-  function executeSlashCommand(cmdName: string): boolean {
+  function executeSlashCommand(cmdName: string, arg?: string): boolean {
     const target = SLASH_MAP.get(cmdName.trim().toLowerCase());
     if (!target) return false;
     setNotice('');
@@ -674,6 +685,8 @@ export default function HomeComposer({
       onNavigate(target.page);
     } else if (target.kind === 'workbench') {
       onOpenWorkbench?.(target.tab);
+    } else if (target.id === 'connect') {
+      onOpenConnect?.(arg || undefined);
     } else if (target.id === 'hidebot') {
       onHideBot?.();
     } else if (target.id === 'new') {
@@ -714,8 +727,8 @@ export default function HomeComposer({
     const modelKey = model?.key;
     const parsedSlash = splitSlashCommand(text);
     if (parsedSlash && !attachments.length && SLASH_MAP.has(parsedSlash.cmd)) {
-      executeSlashCommand(parsedSlash.cmd);
-      if (!parsedSlash.rest) {
+      executeSlashCommand(parsedSlash.cmd, parsedSlash.rest);
+      if (parsedSlash.cmd === '/connect' || !parsedSlash.rest) {
         setDraft('');
         return true;
       }

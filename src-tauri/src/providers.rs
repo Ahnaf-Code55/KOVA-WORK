@@ -1133,9 +1133,9 @@ pub struct RemoteModelItem {
     pub free: bool,
 }
 
-const MAX_MODELS_PER_PROVIDER: usize = 200;
-const MAX_MODELS_TOTAL: usize = 800;
-const MODELS_FETCH_TIMEOUT_SECS: u64 = 10;
+const MAX_MODELS_PER_PROVIDER: usize = 1000;
+const MAX_MODELS_TOTAL: usize = 4000;
+const MODELS_FETCH_TIMEOUT_SECS: u64 = 20;
 
 fn escape_curl_cfg_val(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
@@ -1152,6 +1152,39 @@ fn is_zero_price(val: Option<&Value>) -> bool {
     }
 }
 
+fn models_url_for_provider(provider_id: &str, base: &str) -> String {
+    let key_lower = provider_id.to_ascii_lowercase();
+    if base == "https://opencode.ai/inference/openai/v1" {
+        "https://opencode.ai/inference/v1/models".into()
+    } else if base == "https://opencode.ai/inference/go/openai/v1" {
+        "https://opencode.ai/inference/go/v1/models".into()
+    } else if key_lower == "ollama-local" {
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        format!("{root}/api/tags")
+    } else if matches!(key_lower.as_str(), "anthropic" | "anthropic-api") {
+        format!("{base}/models?limit={MAX_MODELS_PER_PROVIDER}")
+    } else if matches!(key_lower.as_str(), "gemini" | "gemini-api" | "google") {
+        format!("{base}/models?pageSize={MAX_MODELS_PER_PROVIDER}")
+    } else {
+        format!("{base}/models")
+    }
+}
+
+fn entry_supports_generation(entry: &Value) -> bool {
+    let Some(methods) = entry
+        .get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    if methods.is_empty() {
+        return true;
+    }
+    methods
+        .iter()
+        .any(|m| m.as_str().map(|s| s == "generateContent").unwrap_or(false))
+}
+
 fn parse_models_response(
     provider_id: &str,
     provider_label: &str,
@@ -1162,11 +1195,32 @@ fn parse_models_response(
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+    let (entries, is_models_shape) = if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        (Some(arr), false)
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        (Some(arr), true)
+    } else if let Some(arr) = val.as_array() {
+        (Some(arr), false)
+    } else {
+        (None, false)
+    };
+
+    if let Some(arr) = entries {
         for entry in arr {
-            let Some(id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
+            if !entry_supports_generation(entry) {
+                continue;
+            }
+            let raw_id = if is_models_shape {
+                entry.get("name").or_else(|| entry.get("id"))
+            } else {
+                entry.get("id").or_else(|| entry.get("name"))
+            }
+            .and_then(Value::as_str)
+            .map(str::trim);
+            let Some(raw_id) = raw_id else {
                 continue;
             };
+            let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
             if matches!(provider_id, "opencode-zen" | "opencode-go") {
                 let chat = entry.get("type").and_then(Value::as_str).is_none_or(|t| t == "chat");
                 let cost = entry.pointer("/cost/text");
@@ -1180,9 +1234,11 @@ fn parse_models_response(
             }
             let name = entry
                 .get("display_name")
+                .or_else(|| entry.get("displayName"))
                 .or_else(|| entry.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
+                .map(|s| s.strip_prefix("models/").unwrap_or(s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_string();
@@ -1190,7 +1246,8 @@ fn parse_models_response(
             let price_free = pricing
                 .map(|p| is_zero_price(p.get("prompt")) && is_zero_price(p.get("completion")))
                 .unwrap_or(false);
-            let free = price_free
+            let free = provider_id == "ollama-local"
+                || price_free
                 || id.ends_with(":free")
                 || id.contains("/free")
                 || id.ends_with("-free")
@@ -1202,41 +1259,17 @@ fn parse_models_response(
                 name,
                 free,
             });
-            if items.len() >= MAX_MODELS_PER_PROVIDER {
-                break;
-            }
-        }
-    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
-        for entry in arr {
-            let Some(raw_id) = entry.get("name").and_then(Value::as_str).map(str::trim) else {
-                continue;
-            };
-            let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
-            if id.is_empty() || !seen.insert(id.to_string()) {
-                continue;
-            }
-            let name = entry
-                .get("displayName")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id)
-                .to_string();
-            let free = provider_id == "ollama-local" || id.contains("free");
-            items.push(RemoteModelItem {
-                provider_id: provider_id.to_string(),
-                provider_label: provider_label.to_string(),
-                id: id.to_string(),
-                name,
-                free,
-            });
-            if items.len() >= MAX_MODELS_PER_PROVIDER {
-                break;
-            }
         }
     }
 
-    items.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+    items.sort_by(|a, b| {
+        b.free
+            .cmp(&a.free)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    if items.len() > MAX_MODELS_PER_PROVIDER {
+        items.truncate(MAX_MODELS_PER_PROVIDER);
+    }
     Ok(items)
 }
 
@@ -1257,16 +1290,7 @@ fn fetch_models_for_provider(cfg: &ProviderConfig, secret: Option<&str>) -> Resu
     let base = validate_base_url(cfg.base_url.as_deref().unwrap_or(""))?;
     let is_loopback_http = base.starts_with("http://");
     let key_lower = cfg.id.to_ascii_lowercase();
-    let url = if base == "https://opencode.ai/inference/openai/v1" {
-        "https://opencode.ai/inference/v1/models".to_string()
-    } else if base == "https://opencode.ai/inference/go/openai/v1" {
-        "https://opencode.ai/inference/go/v1/models".to_string()
-    } else if key_lower == "ollama-local" {
-        let root = base.strip_suffix("/v1").unwrap_or(&base);
-        format!("{root}/api/tags")
-    } else {
-        format!("{base}/models")
-    };
+    let url = models_url_for_provider(&cfg.id, &base);
 
     let mut cfg_txt = String::new();
     cfg_txt.push_str("silent\nshow-error\nfail\n");
@@ -1487,5 +1511,65 @@ mod tests {
         let ol = parse_models_response("ollama-local", "Ollama (Local)", ollama).unwrap();
         assert_eq!(ol[0].id, "llama3.1:latest");
         assert!(ol[0].free);
+    }
+
+    #[test]
+    fn parse_models_response_handles_bare_array_and_generation_methods() {
+        let bare = r#"[{"id":"custom/model-a","name":"Model A"},{"id":"custom/model-b:free"}]"#;
+        let list = parse_models_response("custom-api", "Custom", bare).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].free && list[0].id == "custom/model-b:free");
+
+        let gem = r#"{"models":[
+            {"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/text-embedding-004","displayName":"Embedding","supportedGenerationMethods":["embedContent"]},
+            {"id":"alt-model-id","displayName":"Alt Model"}
+        ]}"#;
+        let gl = parse_models_response("gemini-api", "Google Gemini API", gem).unwrap();
+        assert_eq!(gl.len(), 2);
+        assert!(gl.iter().any(|m| m.id == "gemini-2.5-pro"));
+        assert!(gl.iter().any(|m| m.id == "alt-model-id"));
+        assert!(!gl.iter().any(|m| m.id == "text-embedding-004"));
+    }
+
+    #[test]
+    fn parse_models_response_preserves_over_200_models_and_sorts_before_truncating() {
+        let mut entries = Vec::new();
+        for i in 0..250 {
+            entries.push(format!(r#"{{"id":"vendor/model-{i:03}","name":"Model {i:03}"}}"#));
+        }
+        let body = format!(r#"{{"data":[{}]}}"#, entries.join(","));
+        let list = parse_models_response("openrouter-api", "OpenRouter API", &body).unwrap();
+        assert_eq!(list.len(), 250);
+
+        let mut big = Vec::new();
+        for i in 0..(MAX_MODELS_PER_PROVIDER + 25) {
+            big.push(format!(r#"{{"id":"vendor/paid-{i:04}","name":"Paid {i:04}"}}"#));
+        }
+        big.push(r#"{"id":"vendor/late-free:free","name":"Late Free"}"#.to_string());
+        let big_body = format!(r#"{{"data":[{}]}}"#, big.join(","));
+        let big_list = parse_models_response("openrouter-api", "OpenRouter API", &big_body).unwrap();
+        assert_eq!(big_list.len(), MAX_MODELS_PER_PROVIDER);
+        assert!(big_list[0].free && big_list[0].id == "vendor/late-free:free");
+    }
+
+    #[test]
+    fn models_url_for_provider_uses_high_limits_and_ollama_tags() {
+        assert_eq!(
+            models_url_for_provider("anthropic-api", "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/models?limit=1000"
+        );
+        assert_eq!(
+            models_url_for_provider("gemini-api", "https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        );
+        assert_eq!(
+            models_url_for_provider("ollama-local", "http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            models_url_for_provider("openrouter-api", "https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1/models"
+        );
     }
 }
