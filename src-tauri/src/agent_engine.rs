@@ -1226,6 +1226,12 @@ fn canonicalize_json_value(val: &Value) -> Value {
     }
 }
 
+fn tool_turn_signature(response: &TurnResponse, outcomes: &[ToolOutcome]) -> String {
+    let calls: Vec<_> = response.tool_calls.iter().map(|call| (&call.name, canonical_args_string(&call.args))).collect();
+    let results: Vec<_> = outcomes.iter().map(|outcome| (&outcome.name, outcome.ok, &outcome.output)).collect();
+    sha256_hex(json!([response.text, calls, results]).to_string().as_bytes())
+}
+
 fn canonical_args_string(val: &Value) -> String {
     canonicalize_json_value(val).to_string()
 }
@@ -4477,7 +4483,8 @@ fn dispatch_turn_http(
             }
             let mut full_msgs = vec![json!({ "role": "system", "content": system_prompt })];
             full_msgs.extend_from_slice(messages);
-            let is_router = base.contains("openrouter") || model.to_ascii_lowercase().contains("auto");
+            let is_router = tauri::Url::parse(&base).ok().and_then(|url| url.host_str().map(str::to_owned)).as_deref() == Some("openrouter.ai")
+                && matches!(model, "openrouter/auto" | "auto");
             let mut payload = json!({
                 "model": model,
                 "stream": true,
@@ -5800,6 +5807,15 @@ where
             }
         }
 
+        let signature = tool_turn_signature(&resp, &turn_outcomes);
+        if last_turn_sig.as_deref() == Some(signature.as_str()) {
+            no_progress_streak += 1;
+        } else {
+            no_progress_streak = 0;
+        }
+        last_turn_sig = Some(signature);
+        halt_no_progress = no_progress_streak >= 2;
+
         // Push assistant message carrying tool calls, then append protocol-matched tool results.
         match protocol {
             ApiProtocol::Gemini => {
@@ -5864,31 +5880,6 @@ where
                     "content": if resp.text.is_empty() { Value::Null } else { Value::String(resp.text.clone()) },
                     "tool_calls": tc_json
                 }));
-                // No-progress detection snapshot (taken before turn_outcomes is moved).
-                {
-                    let mut sig_parts: Vec<String> = resp
-                        .tool_calls
-                        .iter()
-                        .map(|tc| format!("{}:{}", tc.name, tc.args))
-                        .collect();
-                    sig_parts.sort();
-                    let outcome_sig: String = turn_outcomes
-                        .iter()
-                        .map(|o| format!("{}:{}", o.name, o.output))
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    let sig = format!("{}||{}||{}", sig_parts.join("|"), outcome_sig, final_text.len());
-                    if last_turn_sig.as_deref() == Some(sig.as_str()) {
-                        no_progress_streak += 1;
-                    } else {
-                        no_progress_streak = 0;
-                    }
-                    last_turn_sig = Some(sig);
-                    if no_progress_streak >= 2 {
-                        halt_no_progress = true;
-                    }
-                }
-
                 for outcome in turn_outcomes {
                     messages.push(json!({
                         "role": "tool",
@@ -6758,6 +6749,28 @@ mod tests {
     use super::*;
     use crate::agent_store::{create_session, verify_session_chain};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tool_turn_signature_tracks_text_and_results_without_call_ids() {
+        let mut response = TurnResponse {
+            text: "first".into(),
+            tool_calls: vec![ToolCall { id: "1".into(), name: "read_file".into(), args: json!({"path": "a"}) }],
+            input_tokens: 0, output_tokens: 0, tool_args_errors: vec![], incomplete: None,
+        };
+        let mut outcome = ToolOutcome {
+            call_id: "1".into(), name: "read_file".into(), ok: true, output: "a".into(),
+            summary: String::new(), running: false, change: None,
+        };
+        let original = tool_turn_signature(&response, &[outcome.clone()]);
+        response.tool_calls[0].id = "2".into();
+        outcome.call_id = "2".into();
+        assert_eq!(original, tool_turn_signature(&response, &[outcome.clone()]));
+        response.text = "other".into();
+        assert_ne!(original, tool_turn_signature(&response, &[outcome.clone()]));
+        response.text = "first".into();
+        outcome.output = "b".into();
+        assert_ne!(original, tool_turn_signature(&response, &[outcome]));
+    }
 
     fn temp_repo(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
