@@ -31,7 +31,6 @@ type DesktopToolStatus = {
   doctorStatus: string | null;
   doctorIssues: string[];
   doctorSummary: string | null;
-  failedChecks: string[];
   mcpDiscovered: boolean;
   usable: boolean;
   installHint: string;
@@ -980,9 +979,9 @@ export default function KovaWorkbench({
                     {t.id === 'deskdive' && t.doctorOk && !t.mcpDiscovered && (
                       <p className="kwb-note">Enable the DeskDive MCP server with its control and session tools in Extensions.</p>
                     )}
-                    {t.id === 'deskdive' && t.failedChecks && t.failedChecks.length > 0 && (
+                    {t.doctorIssues && t.doctorIssues.length > 0 && (
                       <ul className="kwb-issues">
-                        {t.failedChecks.map((check) => <li key={check}>{check}</li>)}
+                        {t.doctorIssues.map((iss, i) => <li key={i}>{iss}</li>)}
                       </ul>
                     )}
                     {!t.installed && (

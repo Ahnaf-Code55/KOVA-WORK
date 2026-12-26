@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::process::Command;
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,6 @@ pub struct DesktopToolStatus {
     /// Failed diagnostic checks / actionable guidance surfaced to the UI.
     pub doctor_issues: Vec<String>,
     pub doctor_summary: Option<String>,
-    pub failed_checks: Vec<String>,
     /// Whether DeskDive MCP tools are discovered among globally enabled MCP
     /// servers (`extensions::discover_enabled_mcp_tools`). This is global
     /// discovery state, NOT proof that the selected run mounted those tools.
@@ -28,34 +27,6 @@ pub struct DesktopToolStatus {
     /// available in the active run.
     pub usable: bool,
     pub install_hint: String,
-}
-
-#[derive(Deserialize)]
-struct DoctorCheck {
-    name: String,
-    ok: bool,
-}
-
-#[derive(Deserialize)]
-struct DoctorReport {
-    status: String,
-    #[serde(default)]
-    checks: Vec<DoctorCheck>,
-}
-
-/// Parses the JSON emitted by `deskdive doctor --json`. Returns `None` when the
-/// payload is not the documented report (the caller then falls back to the exit
-/// code so a non-JSON doctor never silently claims "healthy").
-fn parse_doctor_report(raw: &str) -> Option<DoctorReport> {
-    serde_json::from_str(raw).ok()
-}
-
-/// Evaluates a parsed report into the badge data: health flag, raw status, and
-/// the names of failed checks. Health requires `status: ok` AND no failed checks.
-fn evaluate_doctor_report(report: &DoctorReport) -> (bool, String, Vec<String>) {
-    let failed_checks: Vec<String> = report.checks.iter().filter(|c| !c.ok).map(|c| c.name.clone()).collect();
-    let ok = report.status == "ok" && failed_checks.is_empty();
-    (ok, report.status.clone(), failed_checks)
 }
 
 fn find_in_path(bin: &str) -> Option<String> {
@@ -76,14 +47,9 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
-/// Default per-user install location for DeskDive (not always on PATH).
-fn default_deskdive_path() -> Option<String> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let candidate = std::path::Path::new(&local)
-        .join("DeskDive")
-        .join("bin")
-        .join(if cfg!(windows) { "deskdive.exe" } else { "deskdive" });
-    candidate.is_file().then(|| candidate.to_string_lossy().to_string())
+fn deskdive_in_local_appdata(local: &std::path::Path) -> Option<String> {
+    let candidate = local.join("DeskDive").join("bin").join("deskdive.exe");
+    candidate.is_file().then(|| candidate.to_string_lossy().into_owned())
 }
 
 fn install_hint_for(id: &str) -> String {
@@ -222,9 +188,8 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
     };
 
     let found = find_in_path(bin).or_else(|| {
-        // DeskDive ships a per-user install that is not always on PATH.
-        if bin == "deskdive" {
-            default_deskdive_path()
+        if cfg!(windows) && id == "deskdive" {
+            std::env::var_os("LOCALAPPDATA").and_then(|local| deskdive_in_local_appdata(std::path::Path::new(&local)))
         } else {
             None
         }
@@ -233,7 +198,6 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
     let mut doctor_status = None;
     let mut doctor_issues = Vec::new();
     let mut doctor_summary = None;
-    let mut failed_checks: Vec<String> = Vec::new();
 
     if id == "deskdive" {
         if let Some(ref exe) = found {
@@ -248,32 +212,10 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
                     doctor_issues = issues;
                     doctor_ok = deskdive_healthy(exit_ok, doctor_status.as_deref(), &doctor_issues);
                     doctor_summary = Some(text.chars().take(400).collect());
-
-                    match parse_doctor_report(&text) {
-                        Some(report) => {
-                            let (ok, status, failed) = evaluate_doctor_report(&report);
-                            doctor_ok = ok;
-                            doctor_status = Some(status);
-                            failed_checks = failed;
-                            for check in &failed_checks {
-                                if !doctor_issues.iter().any(|issue| issue == check) {
-                                    doctor_issues.push(check.clone());
-                                }
-                            }
-                        }
-                        None => {
-                            // Never infer health from an exit code when JSON cannot be parsed.
-                            doctor_ok = false;
-                            if doctor_status.is_none() {
-                                doctor_status = Some("unknown".to_string());
-                            }
-                        }
-                    }
                 }
                 Err(e) => {
                     doctor_summary = Some(format!("doctor failed: {e}"));
                     doctor_issues.push(format!("doctor failed: {e}"));
-                    doctor_status = Some("unknown".to_string());
                 }
             }
         }
@@ -303,7 +245,6 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
         doctor_status,
         doctor_issues,
         doctor_summary,
-        failed_checks,
         mcp_discovered,
         usable,
         install_hint: install_hint_for(&id),
@@ -314,65 +255,16 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
 mod tests {
     use super::*;
 
-    const HEALTHY: &str = r#"{"checks":[{"detail":"active","fix":null,"name":"Physical input monitoring","ok":true},{"detail":"available","fix":null,"name":"Input injection","ok":true}],"next_steps":["deskdive run --text-only"],"status":"ok"}"#;
-
-    const WITH_FAILURES: &str = r#"{"checks":[{"detail":"active","fix":null,"name":"Physical input monitoring","ok":true},{"detail":"missing","fix":"re-enable injection","name":"Input injection","ok":false}],"next_steps":["deskdive ..."],"status":"issues"}"#;
-
     #[test]
-    fn parses_healthy_report() {
-        let report = parse_doctor_report(HEALTHY).expect("valid JSON");
-        assert_eq!(report.status, "ok");
-        assert!(report.checks.iter().all(|c| c.ok));
-    }
-
-    #[test]
-    fn extracts_failed_checks() {
-        let report = parse_doctor_report(WITH_FAILURES).expect("valid JSON");
-        assert_eq!(report.status, "issues");
-        let failed: Vec<&str> = report.checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()).collect();
-        assert_eq!(failed, vec!["Input injection"]);
-    }
-
-    #[test]
-    fn rejects_non_json_payload() {
-        assert!(parse_doctor_report("not json at all").is_none());
-        assert!(parse_doctor_report("").is_none());
-    }
-
-    #[test]
-    fn missing_checks_field_defaults_to_empty() {
-        let report = parse_doctor_report(r#"{"status":"ok"}"#).expect("valid JSON");
-        assert!(report.checks.is_empty());
-    }
-
-    #[test]
-    fn evaluates_healthy_report_as_ok() {
-        let report = parse_doctor_report(HEALTHY).expect("valid JSON");
-        let (ok, status, failed) = evaluate_doctor_report(&report);
-        assert!(ok);
-        assert_eq!(status, "ok");
-        assert!(failed.is_empty());
-    }
-
-    #[test]
-    fn evaluates_issues_report_with_failed_checks() {
-        let report = parse_doctor_report(WITH_FAILURES).expect("valid JSON");
-        let (ok, status, failed) = evaluate_doctor_report(&report);
-        assert!(!ok, "issues report must not claim healthy");
-        assert_eq!(status, "issues");
-        assert_eq!(failed, vec!["Input injection"]);
-    }
-
-    #[test]
-    fn status_ok_with_failed_check_is_not_healthy() {
-        // Edge case: status says ok but a check failed — trust the checks.
-        let report = parse_doctor_report(
-            r#"{"status":"ok","checks":[{"name":"Input injection","ok":false}]}"#,
-        )
-        .expect("valid JSON");
-        let (ok, _, failed) = evaluate_doctor_report(&report);
-        assert!(!ok);
-        assert_eq!(failed, vec!["Input injection"]);
+    fn locates_per_user_deskdive_install() {
+        let dir = std::env::temp_dir().join(format!("kova-deskdive-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(deskdive_in_local_appdata(&dir).is_none());
+        let exe = dir.join("DeskDive/bin/deskdive.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"test").unwrap();
+        assert_eq!(deskdive_in_local_appdata(&dir), Some(exe.to_string_lossy().into_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -404,6 +296,7 @@ mod tests {
         assert!(issues.is_empty());
         assert!(deskdive_healthy(true, status.as_deref(), &issues));
 
+        // Exit 0 but status "issues" with a failed check must NOT be ready.
         let (status, issues) = parse_deskdive_doctor(
             r#"{"status":"issues","checks":[{"name":"x11_frame","ok":false,"message":"black frame; try --session wayland"}]}"#,
         );
@@ -411,10 +304,12 @@ mod tests {
         assert_eq!(issues, vec!["black frame; try --session wayland".to_string()]);
         assert!(!deskdive_healthy(true, status.as_deref(), &issues));
 
+        // A payload without a recognized status (e.g. {}) is never healthy.
         let (status, issues) = parse_deskdive_doctor(r#"{}"#);
         assert!(status.is_none());
         assert!(!deskdive_healthy(true, status.as_deref(), &issues));
 
+        // Exit code nonzero fails regardless.
         assert!(!deskdive_healthy(false, Some("ok"), &[]));
     }
 
