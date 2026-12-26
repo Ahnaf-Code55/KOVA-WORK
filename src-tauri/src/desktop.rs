@@ -263,7 +263,8 @@ mod tests {
         let exe = dir.join("DeskDive").join("bin").join("deskdive.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"test").unwrap();
-        assert_eq!(deskdive_in_local_appdata(&dir), Some(exe.to_string_lossy().into_owned()));
+        // Compare paths, not raw strings: Windows PathBuf normalizes `/` to `\`.
+        assert_eq!(deskdive_in_local_appdata(&dir).as_deref().map(std::path::Path::new), Some(exe.as_path()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
