@@ -1,0 +1,103 @@
+{
+  "issue": 295,
+  "title": "[QA][Windows] v0.9.2 installer smoke test (clean launch, Vault, chat turn, shutdown)",
+  "runDate": "2026-12-27",
+  "host": "Windows 11 Home 10.0.26300 x64 (non-elevated user session)",
+  "release": {
+    "tag": "v0.9.2",
+    "tagCommit": "189d7374a02fcf12bfbe0784c92b5d06980f2cab",
+    "publishedAt": "2026-12-26T18:27:09Z",
+    "assetsTested": [
+      {
+        "name": "KOVA.AGENT_0.9.1_x64-setup.exe",
+        "size": 4604447,
+        "sha256": "8DD98F6C8C69DC6AD7ED8D3291E47ADBA73EC0D4123C59CB507D4666B32248BB",
+        "authenticode": "NotSigned"
+      },
+      {
+        "name": "KOVA.AGENT_0.9.1_x64_en-US.msi",
+        "size": 6545408,
+        "sha256": "ACF3B251404C6C6BDCDCA8358058E6C278F8EB549F2F9C57153DA7721634840D",
+        "authenticode": "NotSigned"
+      }
+    ],
+    "versionLabelFinding": "v0.9.2 tag was cut with tauri.conf.json and src-tauri/Cargo.toml still at 0.9.1; installers are named 0.9.1, Add/Remove Programs shows DisplayVersion 0.9.1, and app_info reports version 0.9.1."
+  },
+  "nsisInstaller": {
+    "silentInstall": { "args": "/S", "exitCode": 0, "installDir": "%LOCALAPPDATA%\\KOVA AGENT", "files": ["kova-agent.exe", "ox-ctx.exe", "uninstall.exe"], "startMenuShortcut": "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\KOVA AGENT.lnk", "registryDisplayVersion": "0.9.1" },
+    "peSubsystem": 2,
+    "silentUninstall": { "args": "/S", "exitCode": 0, "dirRemoved": true, "shortcutRemoved": true, "registryEntryRemoved": true }
+  },
+  "msiInstaller": {
+    "perMachineSilent": { "args": "/qn", "exitCode": 1603, "note": "Per-machine MSI requires elevation (MSI_LUA: silent, no credential elevation possible); non-elevated session cannot complete. Not a defect." },
+    "perUserSilent": { "args": "/qn ALLUSERS=2 MSIINSTALLPERUSER=1", "exitCode": 0, "installDir": "%LOCALAPPDATA%\\KOVA AGENT", "registryDisplayVersion": "0.9.1", "launched": true, "windowTitle": "KOVA WORK", "responding": true, "silentUninstall": { "exitCode": 0, "dirRemoved": true } }
+  },
+  "cleanFirstRun": {
+    "appDataBackedUpAndClearedBeforeLaunch": true,
+    "launchedExe": "%LOCALAPPDATA%\\KOVA AGENT\\kova-agent.exe",
+    "windowClass": "Tauri Window",
+    "windowTitle": "KOVA WORK",
+    "url": "http://tauri.localhost/ (packaged assets; not dev server)",
+    "coldWindowAppearObservedWithinSeconds": 12,
+    "coldStartNote": "First run on a fresh WebView2 data dir: window observed within the 12 s watch window (timing not precise; the watcher overwrote first-seen). Warm relaunch below is precisely timed.",
+    "consoleWindowFlashOnLaunch": [],
+    "alive": true,
+    "appInfo": { "name": "KOVA AGENT", "version": "0.9.1", "runtime": "rust-tauri-v2", "os": "windows", "arch": "x86_64" },
+    "freshDataFilesCreated": ["%LOCALAPPDATA%\\kova-agent\\*.db", "%LOCALAPPDATA%\\com.oqvian.kova-agent\\EBWebView"],
+    "crashEventsInEventLog": 0
+  },
+  "vault": {
+    "secretName": "qa_v0_9_2_smoke (test secret, deleted afterwards)",
+    "secretsSetOk": true,
+    "storage": "file-vault",
+    "vaultFile": "%APPDATA%\\kova-agent\\secrets.vault.json",
+    "secretsListHasName": true,
+    "secretsListLeaksValue": false,
+    "secretsDeleteOk": true,
+    "absentAfterDelete": true,
+    "result": "PASS"
+  },
+  "chatTurn": {
+    "missingKeyIpcError": "Missing Vault API key 'openai_api_key' for 'openai-api'. Add it in Settings → Secret vault or switch models.",
+    "missingKeyUiToast": "Missing Vault API key 'openrouter_api_key' for 'openrouter-api'. Add it in Settings → Secret vault or switch models. Open Settings",
+    "uiErrorShownWithoutCrash": true,
+    "liveModelTurn": "BLOCKED — no provider credentials on this clean host (no API keys in env or vault); no fabricated output",
+    "result": "ERROR-PATH PASS / LIVE TURN BLOCKED"
+  },
+  "shutdown": {
+    "method": "WM_CLOSE to Tauri Window then process exit",
+    "warmLaunchWindowAppearSeconds": 0.31,
+    "secondsToExitAfterClose": 0.12,
+    "exitCode": 0,
+    "orphanedKovaWebView2Processes": 0,
+    "crashEventsInEventLog": 0,
+    "result": "PASS"
+  },
+  "regressionFindings": [
+    {
+      "id": "console-flash-spawn-paths",
+      "summary": "Windows console window flashes on non-launch spawn paths that are not wrapped in util::no_window (CREATE_NO_WINDOW).",
+      "evidence": [
+        "desktop_control_status (deskdive doctor, desktop.rs:204 in v0.9.2): 4 invocations produced 4 visible CASCADIA_HOSTING_WINDOW_CLASS 'Terminal' windows (baseline with deskdive not on PATH: 0).",
+        "harness_lsp_diagnostics (ruff, lsp_diag.rs): 2 invocations produced 2 visible CASCADIA_HOSTING_WINDOW_CLASS 'Windows Terminal' windows.",
+        "Static: other Command::new sites not wrapped in no_window — lsp_diag.rs cargo/node/npx/ruff/pyright, harness.rs powershell/rundll32, desktop.rs deskdive, governor.rs probe."
+      ],
+      "filedAs": "#304"
+    },
+    {
+      "id": "v0.9.2-version-label",
+      "summary": "Release v0.9.2 ships installers/binary/app_info as version 0.9.1 (version not bumped before tagging).",
+      "filedAs": "#305"
+    },
+    {
+      "id": "v0.9.2-deskdive-per-user-discovery",
+      "summary": "v0.9.2 reports DeskDive installed=false when it is installed per-user at %LOCALAPPDATA%\\DeskDive\\bin (PATH-only lookup). Already fixed on main via #292 (deskdive_in_local_appdata fallback); not re-filed.",
+      "status": "fixed on main (#292)"
+    }
+  ],
+  "screenshots": [
+    "automations/evidence/issue295-installed-launch.png",
+    "automations/evidence/issue295-chat-turn-ui.png"
+  ],
+  "result": "CONDITIONAL PASS — install/launch/vault/shutdown PASS; live chat turn BLOCKED (no credentials); console-flash regressions filed"
+}
