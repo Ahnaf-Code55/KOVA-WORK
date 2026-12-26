@@ -1088,7 +1088,11 @@ pub fn harness_contrastive_select(
 }
 
 #[tauri::command]
-pub fn harness_cli_status() -> Vec<CliStatus> {
+pub async fn harness_cli_status() -> Result<Vec<CliStatus>, String> {
+    crate::util::run_blocking(|| Ok(harness_cli_status_blocking())).await
+}
+
+fn harness_cli_status_blocking() -> Vec<CliStatus> {
     ["claude", "codex", "gemini", "opencode", "git", "cargo", "node", "python3"]
         .into_iter()
         .map(|name| CliStatus {

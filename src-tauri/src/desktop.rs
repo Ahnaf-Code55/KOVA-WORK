@@ -145,13 +145,11 @@ fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>) {
     (status, issues)
 }
 
-/// Returns true only when the intended DeskDive server (server id containing
-/// "deskdive") is discovered with at least one tool. A FreeFall-only or
-/// unrelated matching server does not count.
+/// Require the DeskDive server's complete control and stop interface.
 pub(crate) fn deskdive_mcp_discovered(mounted: &[crate::extensions::MountedMcpTool]) -> bool {
-    mounted
+    ["desktop_observe", "desktop_act", "overlay_annotate", "session_status", "session_resume", "session_stop"]
         .iter()
-        .any(|t| t.server_id.to_ascii_lowercase().contains("deskdive") && !t.tool_name.trim().is_empty())
+        .all(|name| mounted.iter().any(|tool| tool.server_id.eq_ignore_ascii_case("deskdive") && tool.tool_name == *name))
 }
 
 /// Determines whether a DeskDive diagnostic is healthy. A recognized healthy
@@ -173,7 +171,11 @@ fn deskdive_healthy(exit_ok: bool, status: Option<&str>, issues: &[String]) -> b
 /// Checks whether `deskdive` or `freefall` is installed on PATH and (for
 /// `deskdive`) runs the read-only `deskdive doctor --json` diagnostic.
 #[tauri::command]
-pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
+pub async fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
+    crate::util::run_blocking(move || desktop_control_status_blocking(id)).await
+}
+
+fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, String> {
     let bin = match id.as_str() {
         "deskdive" => "deskdive",
         "freefall" => "freefall",
@@ -241,6 +243,28 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_requires_desktop_and_safety_tools_from_deskdive() {
+        let tools = |server: &str| {
+            ["desktop_observe", "desktop_act", "overlay_annotate", "session_status", "session_resume", "session_stop"]
+                .iter()
+                .map(|name| crate::extensions::MountedMcpTool {
+                    fn_name: name.to_string(),
+                    server_id: server.to_string(),
+                    tool_name: name.to_string(),
+                    description: String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!deskdive_mcp_discovered(&[]));
+        assert!(!deskdive_mcp_discovered(&tools("freefall")));
+        assert!(!deskdive_mcp_discovered(&tools("not-deskdive")));
+        let mut partial = tools("deskdive");
+        partial.pop();
+        assert!(!deskdive_mcp_discovered(&partial));
+        assert!(deskdive_mcp_discovered(&tools("deskdive")));
+    }
 
     #[test]
     fn healthy_doctor_requires_recognized_status_and_no_issues() {

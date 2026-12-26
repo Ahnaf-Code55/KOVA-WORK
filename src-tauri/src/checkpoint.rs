@@ -6,8 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static CP_SEQ: AtomicU64 = AtomicU64::new(1);
+static CHECKPOINT_MUTATION: Mutex<()> = Mutex::new(());
 const REF_PREFIX: &str = "refs/kova-checkpoints/";
 
 #[derive(Serialize, Clone, Debug)]
@@ -210,7 +212,12 @@ fn resolve_snapshot_commit(stash_out: &std::process::Output, dir: &Path) -> Resu
 /// `<git-common-dir>/kova-checkpoints/<id>.json` so clean snapshots preserve
 /// their real metadata. Untracked files are not included in the snapshot.
 #[tauri::command]
-pub fn checkpoint_save(label: Option<String>, repo_cwd: Option<String>) -> Result<CheckpointInfo, String> {
+pub async fn checkpoint_save(label: Option<String>, repo_cwd: Option<String>) -> Result<CheckpointInfo, String> {
+    crate::util::run_blocking(move || checkpoint_save_blocking(label, repo_cwd)).await
+}
+
+pub fn checkpoint_save_blocking(label: Option<String>, repo_cwd: Option<String>) -> Result<CheckpointInfo, String> {
+    let _guard = CHECKPOINT_MUTATION.lock().map_err(|_| "checkpoint lock poisoned")?;
     let dir = resolve_git_dir(repo_cwd)?;
     let root = repo_root(&dir)?;
     let meta_dir = metadata_dir(&root)?;
@@ -265,7 +272,11 @@ pub fn checkpoint_save(label: Option<String>, repo_cwd: Option<String>) -> Resul
 /// snapshots pointing to `HEAD`. Falls back to commit subject/date for legacy
 /// refs without sidecar metadata.
 #[tauri::command]
-pub fn checkpoint_list(repo_cwd: Option<String>) -> Result<Vec<CheckpointInfo>, String> {
+pub async fn checkpoint_list(repo_cwd: Option<String>) -> Result<Vec<CheckpointInfo>, String> {
+    crate::util::run_blocking(move || checkpoint_list_blocking(repo_cwd)).await
+}
+
+pub fn checkpoint_list_blocking(repo_cwd: Option<String>) -> Result<Vec<CheckpointInfo>, String> {
     let dir = resolve_git_dir(repo_cwd)?;
     let root = repo_root(&dir)?;
     let meta_dir = metadata_dir(&root)?;
@@ -318,7 +329,12 @@ pub fn checkpoint_list(repo_cwd: Option<String>) -> Result<Vec<CheckpointInfo>, 
 /// - **Untracked preservation:** non-conflicting untracked files are untouched.
 /// - **Branch safety:** `HEAD` and branch commit history are not moved.
 #[tauri::command]
-pub fn checkpoint_restore(id: String, repo_cwd: Option<String>) -> Result<String, String> {
+pub async fn checkpoint_restore(id: String, repo_cwd: Option<String>) -> Result<String, String> {
+    crate::util::run_blocking(move || checkpoint_restore_blocking(id, repo_cwd)).await
+}
+
+pub fn checkpoint_restore_blocking(id: String, repo_cwd: Option<String>) -> Result<String, String> {
+    let _guard = CHECKPOINT_MUTATION.lock().map_err(|_| "checkpoint lock poisoned")?;
     if !valid_cp_id(&id) {
         return Err("invalid checkpoint id".to_string());
     }
@@ -408,7 +424,11 @@ fn diff_status_code(code: &str) -> String {
 /// Untracked files are **not** part of the diff: `checkpoint_restore` preserves
 /// them, so they never differ from the snapshot's perspective.
 #[tauri::command]
-pub fn checkpoint_diff(id: String, repo_cwd: Option<String>) -> Result<CheckpointDiff, String> {
+pub async fn checkpoint_diff(id: String, repo_cwd: Option<String>) -> Result<CheckpointDiff, String> {
+    crate::util::run_blocking(move || checkpoint_diff_blocking(id, repo_cwd)).await
+}
+
+pub fn checkpoint_diff_blocking(id: String, repo_cwd: Option<String>) -> Result<CheckpointDiff, String> {
     if !valid_cp_id(&id) {
         return Err("invalid checkpoint id".to_string());
     }
@@ -568,16 +588,16 @@ mod tests {
         let untracked = dir.join("untracked.txt");
         fs::write(&untracked, "keep-me\n").expect("write untracked");
 
-        let cp = checkpoint_save(Some("before-risky".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("before-risky".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save checkpoint");
         assert_ne!(cp.commit, head, "modified tracked file must create a snapshot commit");
-        let list = checkpoint_list(Some(dir.to_string_lossy().to_string())).expect("list");
+        let list = checkpoint_list_blocking(Some(dir.to_string_lossy().to_string())).expect("list");
         let listed = list.iter().find(|c| c.id == cp.id).expect("listed checkpoint");
         assert_eq!(listed.label, "before-risky");
         assert_eq!(listed.created_at, cp.created_at);
 
         fs::write(&file, "corrupted\n").expect("overwrite");
-        checkpoint_restore(cp.id.clone(), Some(dir.to_string_lossy().to_string())).expect("restore");
+        checkpoint_restore_blocking(cp.id.clone(), Some(dir.to_string_lossy().to_string())).expect("restore");
         assert_eq!(fs::read_to_string(&file).expect("read restored"), "snapshot-state\n");
         assert_eq!(fs::read_to_string(&untracked).expect("read untracked"), "keep-me\n");
 
@@ -592,11 +612,11 @@ mod tests {
         git_run(&dir, &["commit", "-q", "-m", "commit subject that differs"]);
 
         let head = current_head(&dir).expect("head");
-        let cp = checkpoint_save(Some("clean-snap".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("clean-snap".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save clean checkpoint");
         assert_eq!(cp.commit, head, "clean repo should fall back to HEAD");
 
-        let list = checkpoint_list(Some(dir.to_string_lossy().to_string())).expect("list");
+        let list = checkpoint_list_blocking(Some(dir.to_string_lossy().to_string())).expect("list");
         let listed = list.iter().find(|c| c.id == cp.id).expect("listed clean checkpoint");
         assert_eq!(listed.label, "clean-snap");
         assert_eq!(listed.created_at, cp.created_at);
@@ -614,7 +634,7 @@ mod tests {
         git_run(&dir, &["add", "note.txt", "target.txt"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
 
-        let cp = checkpoint_save(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Untrack target.txt and replace it with an untracked file on disk.
@@ -623,7 +643,7 @@ mod tests {
         fs::write(&note, "modified-after\n").expect("modify note");
         git_run(&dir, &["add", "note.txt"]);
 
-        let err = checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string()))
+        let err = checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string()))
             .expect_err("restore must fail on untracked collision");
         assert!(err.contains("target.txt"), "unexpected err: {err}");
         assert_eq!(fs::read_to_string(&tracked).expect("read"), "untracked-do-not-lose\n");
@@ -645,11 +665,11 @@ mod tests {
         fs::write(dir1.join("sub/child.txt"), "snap\n").expect("write");
         git_run(&dir1, &["add", "sub/child.txt"]);
         git_run(&dir1, &["commit", "-q", "-m", "initial"]);
-        let cp1 = checkpoint_save(Some("s1".into()), Some(dir1.to_string_lossy().to_string())).expect("save");
+        let cp1 = checkpoint_save_blocking(Some("s1".into()), Some(dir1.to_string_lossy().to_string())).expect("save");
         git_run(&dir1, &["rm", "--cached", "sub/child.txt"]);
         fs::remove_dir_all(dir1.join("sub")).expect("rm sub dir");
         fs::write(dir1.join("sub"), "untracked-file-blocking-dir\n").expect("write sub file");
-        let err1 = checkpoint_restore(cp1.id, Some(dir1.to_string_lossy().to_string()))
+        let err1 = checkpoint_restore_blocking(cp1.id, Some(dir1.to_string_lossy().to_string()))
             .expect_err("must block parent-file conflict");
         assert!(err1.contains("sub"), "unexpected err1: {err1}");
         assert_eq!(
@@ -663,12 +683,12 @@ mod tests {
         fs::write(dir2.join("item"), "snap-file\n").expect("write");
         git_run(&dir2, &["add", "item"]);
         git_run(&dir2, &["commit", "-q", "-m", "initial"]);
-        let cp2 = checkpoint_save(Some("s2".into()), Some(dir2.to_string_lossy().to_string())).expect("save");
+        let cp2 = checkpoint_save_blocking(Some("s2".into()), Some(dir2.to_string_lossy().to_string())).expect("save");
         git_run(&dir2, &["rm", "--cached", "item"]);
         fs::remove_file(dir2.join("item")).expect("rm item");
         fs::create_dir_all(dir2.join("item")).expect("mkdir item");
         fs::write(dir2.join("item/nested.txt"), "untracked-child\n").expect("write nested");
-        let err2 = checkpoint_restore(cp2.id, Some(dir2.to_string_lossy().to_string()))
+        let err2 = checkpoint_restore_blocking(cp2.id, Some(dir2.to_string_lossy().to_string()))
             .expect_err("must block child-dir conflict");
         assert!(err2.contains("item/nested.txt"), "unexpected err2: {err2}");
         assert_eq!(
@@ -686,7 +706,7 @@ mod tests {
         git_run(&dir, &["add", "note.txt"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
 
-        let cp = checkpoint_save(Some("baseline".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("baseline".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Modify + stage note.txt, add + commit one file, add + stage another, leave untracked.
@@ -705,7 +725,7 @@ mod tests {
         let untracked = dir.join("keep_untracked.txt");
         fs::write(&untracked, "safe\n").expect("write");
 
-        checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string())).expect("restore");
+        checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string())).expect("restore");
 
         assert_eq!(fs::read_to_string(&note).expect("read"), "snap\n");
         assert!(!committed_added.exists(), "committed added file must be removed");
@@ -736,13 +756,13 @@ mod tests {
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
 
         let sub_str = sub_dir.to_string_lossy().to_string();
-        let cp = checkpoint_save(Some("from-sub".into()), Some(sub_str.clone())).expect("save");
-        let list = checkpoint_list(Some(sub_str.clone())).expect("list");
+        let cp = checkpoint_save_blocking(Some("from-sub".into()), Some(sub_str.clone())).expect("save");
+        let list = checkpoint_list_blocking(Some(sub_str.clone())).expect("list");
         assert!(list.iter().any(|c| c.id == cp.id && c.label == "from-sub"));
 
         fs::write(&root_file, "root-changed\n").expect("write");
         fs::write(&sub_file, "child-changed\n").expect("write");
-        checkpoint_restore(cp.id, Some(sub_str)).expect("restore");
+        checkpoint_restore_blocking(cp.id, Some(sub_str)).expect("restore");
 
         assert_eq!(fs::read_to_string(&root_file).expect("read root"), "root-snap\n");
         assert_eq!(fs::read_to_string(&sub_file).expect("read child"), "child-snap\n");
@@ -765,7 +785,7 @@ mod tests {
         fs::write(dir.join("linked"), "snap-linked\n").expect("write linked");
         git_run(&dir, &["add", "linked"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
-        let cp = checkpoint_save(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Replace tracked `linked` with an untracked symlink to a directory
@@ -777,7 +797,7 @@ mod tests {
         // Outside file content before restore (must remain untouched).
         let before = fs::read_to_string(&outside_file).expect("read outside file");
 
-        let err = checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string()))
+        let err = checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string()))
             .expect_err("restore must abort on untracked symlink escaping repo");
         assert!(
             err.contains("linked"),
@@ -809,12 +829,12 @@ mod tests {
         fs::write(dir.join("b.txt"), "keep\n").expect("write b");
         git_run(&dir, &["add", "-A"]);
         git_run(&dir, &["commit", "-q", "-m", "init"]);
-        let cp = checkpoint_save(Some("base".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("base".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Nothing changed yet: an empty, identical diff.
         let clean =
-            checkpoint_diff(cp.id.clone(), Some(dir.to_string_lossy().to_string())).expect("diff");
+            checkpoint_diff_blocking(cp.id.clone(), Some(dir.to_string_lossy().to_string())).expect("diff");
         assert!(clean.identical, "fresh checkpoint must be identical");
         assert_eq!(clean.file_count, 0);
 
@@ -824,7 +844,7 @@ mod tests {
         fs::write(dir.join("c.txt"), "new\n").expect("write c");
         git_run(&dir, &["add", "-A"]);
 
-        let d = checkpoint_diff(cp.id.clone(), Some(dir.to_string_lossy().to_string()))
+        let d = checkpoint_diff_blocking(cp.id.clone(), Some(dir.to_string_lossy().to_string()))
             .expect("diff");
         assert_eq!(d.id, cp.id);
         assert_eq!(d.commit, cp.commit);
@@ -842,8 +862,8 @@ mod tests {
 
         // Malformed and unknown ids fail closed.
         let cwd = Some(dir.to_string_lossy().to_string());
-        assert!(checkpoint_diff("../evil".into(), cwd.clone()).is_err());
-        assert!(checkpoint_diff("cp-no-such-checkpoint".into(), cwd).is_err());
+        assert!(checkpoint_diff_blocking("../evil".into(), cwd.clone()).is_err());
+        assert!(checkpoint_diff_blocking("cp-no-such-checkpoint".into(), cwd).is_err());
     }
 
     #[test]
@@ -866,7 +886,7 @@ mod tests {
         }
         git_run(&dir, &["add", "-A"]);
         git_run(&dir, &["commit", "-q", "-m", "init"]);
-        let cp = checkpoint_save(Some("base".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("base".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         for n in names.iter().filter(|n| **n != "plain.txt") {
@@ -875,7 +895,7 @@ mod tests {
         fs::remove_file(dir.join("plain.txt")).expect("rm");
         git_run(&dir, &["add", "-A"]);
 
-        let d = checkpoint_diff(cp.id.clone(), Some(dir.to_string_lossy().to_string()))
+        let d = checkpoint_diff_blocking(cp.id.clone(), Some(dir.to_string_lossy().to_string()))
             .expect("diff");
         assert_eq!(d.file_count, names.len(), "every edited file plus the deletion");
         let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
@@ -900,13 +920,13 @@ mod tests {
         fs::write(dir.join("base.txt"), "init\n").expect("write base");
         git_run(&dir, &["add", "-A"]);
         git_run(&dir, &["commit", "-q", "-m", "init"]);
-        let cp = checkpoint_save(Some("base".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("base".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
         for i in 0..505 {
             fs::write(dir.join(format!("f_{i:03}.txt")), "x\n").expect("write");
         }
         git_run(&dir, &["add", "-A"]);
-        let d = checkpoint_diff(cp.id, Some(dir.to_string_lossy().to_string())).expect("diff");
+        let d = checkpoint_diff_blocking(cp.id, Some(dir.to_string_lossy().to_string())).expect("diff");
         assert_eq!(d.files.len(), MAX_DIFF_FILES);
         assert_eq!(d.file_count, 505);
         assert!(d.truncated);
@@ -919,7 +939,7 @@ mod tests {
         fs::write(&ro, "snap-ro\n").expect("write ro");
         git_run(&dir, &["add", "ro.txt"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
-        let cp = checkpoint_save(Some("baseline".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("baseline".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Make the tracked file read-only and modify it in the working tree.
@@ -940,7 +960,7 @@ mod tests {
         assert!(ro.metadata().expect("stat").permissions().readonly());
 
         // Restore must not panic and must not corrupt the repo.
-        let res = checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string()));
+        let res = checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string()));
         assert!(
             res.is_ok(),
             "restore must be a clean result, not a panic: {res:?}"
@@ -965,7 +985,7 @@ mod tests {
         fs::write(dir.join("foo.txt"), "snap-foo\n").expect("write foo");
         git_run(&dir, &["add", "foo.txt"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
-        let cp = checkpoint_save(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Untrack foo.txt, leave an untracked Foo.txt (case-only rename) on disk.
@@ -973,7 +993,7 @@ mod tests {
         fs::remove_file(dir.join("foo.txt")).expect("rm foo");
         fs::write(dir.join("Foo.txt"), "keep-foo\n").expect("write Foo");
 
-        let res = checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string()));
+        let res = checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string()));
         assert!(
             res.is_ok(),
             "restore must not abort on case-only rename: {res:?}"
@@ -998,7 +1018,7 @@ mod tests {
         fs::write(dir.join("item"), "snap-item\n").expect("write item");
         git_run(&dir, &["add", "item"]);
         git_run(&dir, &["commit", "-q", "-m", "initial"]);
-        let cp = checkpoint_save(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
+        let cp = checkpoint_save_blocking(Some("snap".into()), Some(dir.to_string_lossy().to_string()))
             .expect("save");
 
         // Untrack `item`, replace with a deeply nested untracked dir
@@ -1013,7 +1033,7 @@ mod tests {
         let deep_file = deep.join("deep.txt");
         fs::write(&deep_file, "deep-untracked\n").expect("write deep");
 
-        let err = checkpoint_restore(cp.id, Some(dir.to_string_lossy().to_string()))
+        let err = checkpoint_restore_blocking(cp.id, Some(dir.to_string_lossy().to_string()))
             .expect_err("restore must abort on nested untracked under snapshot file");
         assert!(err.contains("item/d1"), "unexpected err: {err}");
         // Untracked deep file must be preserved (restore aborted before touching).
@@ -1042,7 +1062,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kova-cp-fail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        let res = checkpoint_save(Some("bad-repo".into()), Some(dir.to_string_lossy().to_string()));
+        let res = checkpoint_save_blocking(Some("bad-repo".into()), Some(dir.to_string_lossy().to_string()));
         assert!(res.is_err(), "checkpoint_save outside git repo must fail");
         let _ = fs::remove_dir_all(&dir);
     }

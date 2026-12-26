@@ -1274,9 +1274,8 @@ fn start_cli_run(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn agent_run_start(
-    state: State<'_, AgentExecState>,
-    harness_lock: State<'_, HarnessLock>,
+pub async fn agent_run_start(
+    app: tauri::AppHandle,
     prompt: String,
     provider_id: Option<String>,
     repo_cwd: Option<String>,
@@ -1286,22 +1285,27 @@ pub fn agent_run_start(
     model: Option<String>,
     cli_session: Option<String>,
 ) -> Result<AgentRunHandle, String> {
-    if let (Some(ws), Some(route)) = (workspace_id, route_id) {
-        if !ws.trim().is_empty() && !route.trim().is_empty() {
-            return start_direct_api_run(state, ws, route, prompt, effort);
+    use tauri::Manager;
+    crate::util::run_blocking(move || {
+        let state = app.state::<AgentExecState>();
+        let harness_lock = app.state::<HarnessLock>();
+        if let (Some(ws), Some(route)) = (workspace_id, route_id) {
+            if !ws.trim().is_empty() && !route.trim().is_empty() {
+                return start_direct_api_run(state, ws, route, prompt, effort);
+            }
         }
-    }
-    let pid = provider_id.ok_or_else(|| "Provide routeId or providerId".to_string())?;
-    let cwd = if pid == "opencode-sub"
-        && model
-            .as_deref()
-            .is_some_and(crate::providers::is_opencode_cli_free_model)
-    {
-        repo_cwd.unwrap_or_default()
-    } else {
-        repo_cwd.ok_or_else(|| "Provide repoCwd for CLI execution".to_string())?
-    };
-    start_cli_run(state, harness_lock, pid, cwd, prompt, model, cli_session)
+        let pid = provider_id.ok_or_else(|| "Provide routeId or providerId".to_string())?;
+        let cwd = if pid == "opencode-sub"
+            && model
+                .as_deref()
+                .is_some_and(crate::providers::is_opencode_cli_free_model)
+        {
+            repo_cwd.unwrap_or_default()
+        } else {
+            repo_cwd.ok_or_else(|| "Provide repoCwd for CLI execution".to_string())?
+        };
+        start_cli_run(state, harness_lock, pid, cwd, prompt, model, cli_session)
+    }).await
 }
 
 #[tauri::command]
@@ -1393,7 +1397,7 @@ fn cancel_run_in_state(state: &AgentExecState, run_id: &str) -> Result<AgentRunP
     };
     if let Some(mut child) = child_opt {
         let _ = child.kill();
-        let _ = child.wait();
+        std::thread::spawn(move || { let _ = child.wait(); });
     }
     let mut guard = buf_arc.lock().map_err(|_| "run buffer lock poisoned")?;
     guard.done = true;
