@@ -25,7 +25,8 @@ use crate::governor::{
 use crate::harness::{read_trusted_repos, resolve_trusted_repo_with_list, HarnessLock};
 use crate::lsp_diag::run_lsp_diagnostics_with_trusted;
 use crate::providers::{
-    default_providers, is_kilo_auto_free, opencode_session_header, validate_opencode_model, lookup_provider_base_url, lookup_provider_config, validate_base_url,
+    default_providers, is_kilo_auto_free, lookup_provider_base_url, lookup_provider_config,
+    opencode_session_header, validate_base_url, validate_opencode_model,
 };
 use crate::secrets::read_secret_internal;
 use crate::skills_auto::suggest_skills_internal;
@@ -98,6 +99,7 @@ pub enum EngineRunStatus {
     AwaitingApproval,
     Completed,
     Limited,
+    Incomplete,
     Failed,
     Cancelled,
 }
@@ -244,7 +246,8 @@ pub fn requires_approval(mode: PermissionMode, tool_name: &str) -> bool {
 
 fn summarize_tool_call(call: &ToolCall) -> String {
     match call.name.as_str() {
-        "read_file" | "write_file" | "edit_file" | "create_dir" | "delete_file" | "start_preview" => call
+        "read_file" | "write_file" | "edit_file" | "create_dir" | "delete_file"
+        | "start_preview" => call
             .args
             .get("path")
             .and_then(Value::as_str)
@@ -292,11 +295,21 @@ fn summarize_tool_call(call: &ToolCall) -> String {
 fn file_change_text(root: &Path, rel: &str) -> Option<String> {
     let path = resolve_contained_path(root, rel, true).ok()?;
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    if name.starts_with(".env") || name.contains("secret") || name.ends_with(".pem") || name.ends_with(".key") {
+    if name.starts_with(".env")
+        || name.contains("secret")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+    {
         return None;
     }
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_WRITE_BYTES as u64 => fs::read_to_string(path).ok(),
+        Ok(meta)
+            if meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.len() <= MAX_WRITE_BYTES as u64 =>
+        {
+            fs::read_to_string(path).ok()
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         _ => None,
     }
@@ -306,14 +319,34 @@ fn file_change(path: &str, before: &str, after: &str) -> Option<FileChange> {
     let old: Vec<_> = before.lines().collect();
     let new: Vec<_> = after.lines().collect();
     let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     let removed = &old[prefix..old.len() - suffix];
     let added = &new[prefix..new.len() - suffix];
-    if removed.is_empty() && added.is_empty() { return None; }
-    let diff = removed.iter().map(|line| format!("-{line}"))
-        .chain(added.iter().map(|line| format!("+{line}"))).collect::<Vec<_>>().join("\n");
-    let diff = if looks_like_raw_secret(&diff) { "[redacted]".into() } else { cap_utf8(&diff, 16000) };
-    Some(FileChange { path: path.into(), added: added.len(), removed: removed.len(), diff })
+    if removed.is_empty() && added.is_empty() {
+        return None;
+    }
+    let diff = removed
+        .iter()
+        .map(|line| format!("-{line}"))
+        .chain(added.iter().map(|line| format!("+{line}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let diff = if looks_like_raw_secret(&diff) {
+        "[redacted]".into()
+    } else {
+        cap_utf8(&diff, 16000)
+    };
+    Some(FileChange {
+        path: path.into(),
+        added: added.len(),
+        removed: removed.len(),
+        diff,
+    })
 }
 
 fn activity_summary(call: &ToolCall) -> String {
@@ -361,6 +394,9 @@ pub struct TurnResponse {
     pub output_tokens: u64,
     #[serde(skip)]
     pub tool_args_errors: Vec<(String, String, String)>,
+    /// Set when a streamed turn ended before a terminal provider event.
+    #[serde(skip)]
+    pub incomplete: Option<String>,
 }
 
 #[cfg(test)]
@@ -376,6 +412,7 @@ fn plain_turn_response(
         input_tokens,
         output_tokens,
         tool_args_errors: Vec::new(),
+        incomplete: None,
     }
 }
 
@@ -638,7 +675,13 @@ pub(crate) enum ToolTier {
     Full,
 }
 
-const LEAN_CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "run_command", "start_preview"];
+const LEAN_CORE_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "start_preview",
+];
 
 #[allow(dead_code)]
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -681,9 +724,21 @@ fn current_utc_timestamp() -> String {
 
 fn is_simple_greeting(prompt: &str) -> bool {
     matches!(
-        prompt.trim().trim_end_matches(['!', '?', '.']).trim().to_ascii_lowercase().as_str(),
-        "hi" | "hey" | "hello" | "hiya" | "good morning" | "good afternoon" | "good evening"
-            | "hi kova" | "hey kova" | "hello kova"
+        prompt
+            .trim()
+            .trim_end_matches(['!', '?', '.'])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "hi" | "hey"
+            | "hello"
+            | "hiya"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+            | "hi kova"
+            | "hey kova"
+            | "hello kova"
     )
 }
 
@@ -2944,33 +2999,56 @@ pub(crate) fn execute_tool_with_runtime(
             Ok(cap_utf8(&combined, MAX_TOOL_OUTPUT_BYTES))
         })(),
         "start_preview" => (|| -> Result<String, String> {
-            let path = call.args.get("path").and_then(Value::as_str)
+            let path = call
+                .args
+                .get("path")
+                .and_then(Value::as_str)
                 .ok_or("Preview directory is required")?;
             let dir = resolve_contained_path(repo_root, path, false)?;
-            let index = resolve_contained_path(repo_root, &dir.join("index.html").to_string_lossy(), false)?;
+            let index = resolve_contained_path(
+                repo_root,
+                &dir.join("index.html").to_string_lossy(),
+                false,
+            )?;
             if !dir.is_dir() || !index.is_file() {
                 return Err("Preview directory must contain index.html".into());
             }
-            let port = call.args.get("port").and_then(Value::as_u64).unwrap_or(8080);
+            let port = call
+                .args
+                .get("port")
+                .and_then(Value::as_u64)
+                .unwrap_or(8080);
             if !(1024..=65535).contains(&port) {
                 return Err("Preview port must be between 1024 and 65535".into());
             }
             let mut child = no_window(Command::new("python3"))
                 .args(["-u", "-c", include_str!("preview_server.py")])
-                .arg(&dir).arg(port.to_string())
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-                .spawn().map_err(|e| format!("Could not start preview with python3: {e}"))?;
-            let stdout = child.stdout.take().ok_or("Could not read preview startup")?;
+                .arg(&dir)
+                .arg(port.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start preview with python3: {e}"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or("Could not read preview startup")?;
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let mut line = String::new();
                 let _ = BufReader::new(stdout).read_line(&mut line);
                 let _ = tx.send(line);
             });
-            if !rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|line| line.starts_with("Serving HTTP")) {
+            if !rx
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok_and(|line| line.starts_with("Serving HTTP"))
+            {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Preview failed to start on port {port}; try another port or check python3"));
+                return Err(format!(
+                    "Preview failed to start on port {port}; try another port or check python3"
+                ));
             }
             thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(1800);
@@ -2983,7 +3061,9 @@ pub(crate) fn execute_tool_with_runtime(
                 let _ = child.kill();
                 let _ = child.wait();
             });
-            Ok(format!("Preview running at http://127.0.0.1:{port}/ for up to 30 minutes."))
+            Ok(format!(
+                "Preview running at http://127.0.0.1:{port}/ for up to 30 minutes."
+            ))
         })(),
         "run_command" => (|| -> Result<String, String> {
             let mut bin = call
@@ -3061,13 +3141,21 @@ pub(crate) fn execute_tool_with_runtime(
                 String::from_utf8_lossy(&out.stderr)
             );
             let mut combined = combined;
-            if bin == "npm" && out.status_code != Some(0) && args.first().is_some_and(|arg| arg == "run") {
+            if bin == "npm"
+                && out.status_code != Some(0)
+                && args.first().is_some_and(|arg| arg == "run")
+            {
                 if let Ok(file) = File::open(repo_root.join("package.json")) {
                     let mut contents = String::new();
                     if file.take(64 * 1024).read_to_string(&mut contents).is_ok() {
                         if let Ok(package) = serde_json::from_str::<Value>(&contents) {
-                            if let Some(scripts) = package.get("scripts").and_then(Value::as_object) {
-                                let names = scripts.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+                            if let Some(scripts) = package.get("scripts").and_then(Value::as_object)
+                            {
+                                let names = scripts
+                                    .keys()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
                                 combined.push_str(&format!("\nAvailable npm scripts: {names}"));
                             }
                         }
@@ -3555,6 +3643,7 @@ pub fn parse_turn_response(protocol: ApiProtocol, raw_json: &str) -> Result<Turn
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
                 tool_args_errors,
+                incomplete: None,
             })
         }
         ApiProtocol::Anthropic => {
@@ -3630,6 +3719,7 @@ pub fn parse_turn_response(protocol: ApiProtocol, raw_json: &str) -> Result<Turn
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
                 tool_args_errors,
+                incomplete: None,
             })
         }
         _ => {
@@ -3703,6 +3793,7 @@ pub fn parse_turn_response(protocol: ApiProtocol, raw_json: &str) -> Result<Turn
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
                 tool_args_errors,
+                incomplete: None,
             })
         }
     }
@@ -3772,6 +3863,7 @@ struct SseTurnAccumulator {
     block_reason: Option<String>,
     error: Option<String>,
     parse_error: Option<String>,
+    saw_terminal: bool,
 }
 
 impl SseTurnAccumulator {
@@ -3803,7 +3895,11 @@ impl SseTurnAccumulator {
             return false;
         };
         let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload.is_empty() {
+            return true;
+        }
+        if payload == "[DONE]" {
+            self.saw_terminal = true;
             return true;
         }
         let val = match serde_json::from_str::<Value>(payload) {
@@ -3836,6 +3932,9 @@ impl SseTurnAccumulator {
         match protocol {
             ApiProtocol::Anthropic => {
                 let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "message_stop" {
+                    self.saw_terminal = true;
+                }
                 let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if kind == "content_block_start" {
                     if let Some(cb) = val.get("content_block") {
@@ -3871,6 +3970,7 @@ impl SseTurnAccumulator {
                         .and_then(Value::as_str)
                     {
                         self.finish_reason = Some(sr.to_string());
+                        self.saw_terminal = true;
                     }
                 }
             }
@@ -3888,7 +3988,10 @@ impl SseTurnAccumulator {
                     .and_then(|a| a.first())
                 {
                     if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
-                        self.finish_reason = Some(fr.to_string());
+                        if !fr.is_empty() {
+                            self.finish_reason = Some(fr.to_string());
+                            self.saw_terminal = true;
+                        }
                     }
                     if let Some(parts) = cand
                         .get("content")
@@ -3919,7 +4022,10 @@ impl SseTurnAccumulator {
                     .and_then(|a| a.first())
                 {
                     if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                        self.finish_reason = Some(fr.to_string());
+                        if !fr.is_empty() {
+                            self.finish_reason = Some(fr.to_string());
+                            self.saw_terminal = true;
+                        }
                     }
                     if let Some(arr) = choice
                         .get("delta")
@@ -3966,6 +4072,19 @@ impl SseTurnAccumulator {
         }
         if let Some(perr) = self.parse_error {
             return Err(perr);
+        }
+        if !self.saw_terminal {
+            return Ok(TurnResponse {
+                text: self.text,
+                tool_calls: Vec::new(),
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                tool_args_errors: Vec::new(),
+                incomplete: Some(
+                    "Model stream ended before a terminal event; response marked incomplete."
+                        .into(),
+                ),
+            });
         }
         let mut tool_args_errors = Vec::new();
         let tool_calls = match protocol {
@@ -4043,6 +4162,7 @@ impl SseTurnAccumulator {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             tool_args_errors,
+            incomplete: None,
         })
     }
 }
@@ -4090,10 +4210,18 @@ fn extract_json_error_message(raw: &str) -> Option<String> {
 }
 
 fn openai_effort<'a>(provider: &str, model: &str, effort: Option<&'a str>) -> Option<&'a str> {
-    if provider != "openai-api" || !matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1") {
+    if provider != "openai-api"
+        || !matches!(
+            model,
+            "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1"
+        )
+    {
         return None;
     }
-    effort.filter(|e| matches!(*e, "low" | "medium" | "high") || (*e == "minimal" && matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano")))
+    effort.filter(|e| {
+        matches!(*e, "low" | "medium" | "high")
+            || (*e == "minimal" && matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano"))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4161,13 +4289,18 @@ fn dispatch_turn_http(
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": gem_contents
             });
-            if provider_label == "gemini-api" && matches!(model, "gemini-2.5-pro" | "gemini-2.5-flash") {
+            if provider_label == "gemini-api"
+                && matches!(model, "gemini-2.5-pro" | "gemini-2.5-flash")
+            {
                 let budget = match effort {
-                    Some("low") => Some(1024), Some("medium") => Some(8192),
-                    Some("high") => Some(24576), _ => None,
+                    Some("low") => Some(1024),
+                    Some("medium") => Some(8192),
+                    Some("high") => Some(24576),
+                    _ => None,
                 };
                 if let Some(budget) = budget {
-                    payload["generationConfig"] = json!({ "thinkingConfig": { "thinkingBudget": budget } });
+                    payload["generationConfig"] =
+                        json!({ "thinkingConfig": { "thinkingBudget": budget } });
                 }
             }
             if tool_tier != ToolTier::None {
@@ -4191,8 +4324,12 @@ fn dispatch_turn_http(
                 "system": system_prompt,
                 "messages": messages
             });
-            if provider_label == "anthropic-api" && matches!(model, "claude-sonnet-4-6" | "claude-opus-4-6") {
-                if let Some(effort) = effort.filter(|e| matches!(*e, "low" | "medium" | "high" | "max")) {
+            if provider_label == "anthropic-api"
+                && matches!(model, "claude-sonnet-4-6" | "claude-opus-4-6")
+            {
+                if let Some(effort) =
+                    effort.filter(|e| matches!(*e, "low" | "medium" | "high" | "max"))
+                {
                     payload["output_config"] = json!({ "effort": effort });
                 }
             }
@@ -4217,7 +4354,12 @@ fn dispatch_turn_http(
                 "stream": true,
                 "messages": full_msgs
             });
-            if provider_label == "openai-api" && matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1") {
+            if provider_label == "openai-api"
+                && matches!(
+                    model,
+                    "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1"
+                )
+            {
                 payload.as_object_mut().unwrap().remove("max_tokens");
                 payload["max_completion_tokens"] = json!(32768);
             }
@@ -4360,7 +4502,10 @@ fn dispatch_turn_http(
                 if cancelled.load(Ordering::Relaxed) {
                     return Err("Run cancelled".into());
                 }
-                return Err("HTTP client did not exit after closing its response. Retry the request.".into());
+                return Err(
+                    "HTTP client did not exit after closing its response. Retry the request."
+                        .into(),
+                );
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -4830,7 +4975,7 @@ fn execute_gated_tool(
                 name: tc.name.clone(),
                 summary: activity_summary(tc),
                 running: false,
-            change: None,
+                change: None,
                 ok: false,
                 output: "Tool call denied by user.".into(),
             },
@@ -5159,17 +5304,57 @@ where
         }
         if let Some(st) = store {
             if let Ok(conn) = st.0.lock() {
-                if let Ok(ev) = append_event(
-                    &conn,
-                    session_id,
-                    "assistant_message",
-                    &json!({ "turn": turn, "text": resp.text, "toolCalls": resp.tool_calls })
-                        .to_string(),
-                ) {
+                let payload = if resp.incomplete.is_some() {
+                    json!({ "turn": turn, "text": resp.text, "toolCalls": [], "incomplete": true })
+                } else {
+                    json!({ "turn": turn, "text": resp.text, "toolCalls": resp.tool_calls })
+                };
+                if let Ok(ev) =
+                    append_event(&conn, session_id, "assistant_message", &payload.to_string())
+                {
                     last_event_seq = Some(last_event_seq.map_or(ev.seq, |prev| prev.max(ev.seq)));
                     record_event_seq(opts.last_event_seq, ev.seq);
                 }
             }
+        }
+        if let Some(reason) = resp.incomplete {
+            on_progress(turn, &final_text, &outcomes, total_in, total_out);
+            if let Some(st) = store {
+                if let Ok(conn) = st.0.lock() {
+                    if let Ok(ev) = append_event(
+                        &conn,
+                        session_id,
+                        "run_incomplete",
+                        &json!({ "turn": turn, "error": reason, "inputTokens": total_in, "outputTokens": total_out })
+                            .to_string(),
+                    ) {
+                        last_event_seq = Some(last_event_seq.map_or(ev.seq, |prev| prev.max(ev.seq)));
+                        record_event_seq(opts.last_event_seq, ev.seq);
+                    }
+                }
+            }
+            return Ok(EngineRunSnapshot {
+                run_id: String::new(),
+                session_id: session_id.to_string(),
+                status: EngineRunStatus::Incomplete,
+                turns: turn,
+                max_turns: limit,
+                text: final_text,
+                plan: String::new(),
+                tool_calls: outcomes,
+                usage: EngineUsage {
+                    input_tokens: total_in,
+                    output_tokens: total_out,
+                    total_tokens: total_in.saturating_add(total_out),
+                },
+                pending_approval: None,
+                permission_mode,
+                error: Some(reason),
+                done: true,
+                fallback_from,
+                max_tokens_budget: opts.max_total_tokens,
+                last_event_seq,
+            });
         }
 
         if resp.tool_calls.is_empty() {
@@ -5260,7 +5445,7 @@ where
                     }
                 }
                 return Ok(EngineRunSnapshot {
-                plan: String::new(),
+                    plan: String::new(),
                     run_id: String::new(),
                     session_id: session_id.to_string(),
                     status: EngineRunStatus::Cancelled,
@@ -5372,7 +5557,9 @@ where
             });
             on_progress(turn, &final_text, &activity, total_in, total_out);
 
-            let before_text = edit_key.as_deref().and_then(|path| file_change_text(repo_root, path));
+            let before_text = edit_key
+                .as_deref()
+                .and_then(|path| file_change_text(repo_root, path));
             let (mut outcome, executed) = execute_gated_tool(
                 repo_root,
                 workspace_id,
@@ -5389,7 +5576,8 @@ where
             );
             if outcome.ok {
                 if let (Some(path), Some(before)) = (edit_key.as_deref(), before_text.as_deref()) {
-                    outcome.change = file_change_text(repo_root, path).and_then(|after| file_change(path, before, &after));
+                    outcome.change = file_change_text(repo_root, path)
+                        .and_then(|after| file_change(path, before, &after));
                 }
             }
             if let Some(atom) = opts.last_event_seq {
@@ -5442,7 +5630,9 @@ where
 
             let repeated_read = if tc.name == "read_file" && outcome.ok {
                 let hash = sha256_hex(outcome.output.as_bytes());
-                let entry = last_read_results.entry(call_sig).or_insert_with(|| (hash.clone(), 0));
+                let entry = last_read_results
+                    .entry(call_sig)
+                    .or_insert_with(|| (hash.clone(), 0));
                 if entry.0 != hash {
                     *entry = (hash, 0);
                 }
@@ -5548,7 +5738,8 @@ where
                 &conn,
                 session_id,
                 "assistant_message",
-                &json!({ "turn": completed_turns, "text": notice, "stopReason": "run_limit" }).to_string(),
+                &json!({ "turn": completed_turns, "text": notice, "stopReason": "run_limit" })
+                    .to_string(),
             ) {
                 last_event_seq = Some(last_event_seq.map_or(ev.seq, |prev| prev.max(ev.seq)));
                 record_event_seq(opts.last_event_seq, ev.seq);
@@ -5635,8 +5826,8 @@ pub(crate) fn start_engine_run_inner(
     }
     let greeting = is_simple_greeting(&prompt);
     let requested_tier = select_tool_tier(&prompt, tool_access.as_deref());
-    let chat_without_folder = repo_cwd.trim().is_empty()
-        && select_tool_tier(&prompt, Some("auto")) == ToolTier::None;
+    let chat_without_folder =
+        repo_cwd.trim().is_empty() && select_tool_tier(&prompt, Some("auto")) == ToolTier::None;
     let trusted_repo = if chat_without_folder {
         PathBuf::new()
     } else {
@@ -5781,7 +5972,8 @@ pub(crate) fn start_engine_run_inner(
     let system_prompt = system_parts.join("\n\n");
     let (secret, expected_key_label, effective_secret_name) =
         resolve_provider_secret(&provider, secret_name.as_deref());
-    let kilo_auto_free = protocol == ApiProtocol::OpenAiCompat && is_kilo_auto_free(&base_url, &model);
+    let kilo_auto_free =
+        protocol == ApiProtocol::OpenAiCompat && is_kilo_auto_free(&base_url, &model);
     if secret.is_none()
         && effective_secret_name.is_some()
         && !is_local_endpoint(&base_url)
@@ -5908,9 +6100,14 @@ pub(crate) fn start_engine_run_inner(
         let wants_plan = tool_tier != ToolTier::None
             || prompt.to_ascii_lowercase().contains("think first")
             || prompt.to_ascii_lowercase().contains("plan first");
-        let mut plan_usage = EngineUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+        let mut plan_usage = EngineUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+        };
         if wants_plan && !cancel_t.load(Ordering::Relaxed) {
-            let plan_messages = vec![json!({ "role": "user", "content": format!("Task to plan:\n{prompt}") })];
+            let plan_messages =
+                vec![json!({ "role": "user", "content": format!("Task to plan:\n{prompt}") })];
             let plan_snap = Arc::clone(&snap_t);
             let result = dispatch_turn_http(
                 protocol, &base_url, &model,
@@ -5928,7 +6125,8 @@ pub(crate) fn start_engine_run_inner(
             if let Ok(response) = result {
                 plan_usage.input_tokens = response.input_tokens;
                 plan_usage.output_tokens = response.output_tokens;
-                plan_usage.total_tokens = response.input_tokens.saturating_add(response.output_tokens);
+                plan_usage.total_tokens =
+                    response.input_tokens.saturating_add(response.output_tokens);
             }
         }
 
@@ -6070,7 +6268,9 @@ pub(crate) fn start_engine_run_inner(
                         g.usage = EngineUsage {
                             input_tokens: in_tok.saturating_add(plan_usage.input_tokens),
                             output_tokens: out_tok.saturating_add(plan_usage.output_tokens),
-                            total_tokens: in_tok.saturating_add(out_tok).saturating_add(plan_usage.total_tokens),
+                            total_tokens: in_tok
+                                .saturating_add(out_tok)
+                                .saturating_add(plan_usage.total_tokens),
                         };
                         if latest_seq > 0 {
                             g.last_event_seq = Some(latest_seq);
@@ -6221,9 +6421,18 @@ pub(crate) fn start_engine_run_inner(
                                 .map_or(latest_seq, |prev| prev.max(latest_seq)),
                         );
                     }
-                    final_snap.usage.input_tokens = final_snap.usage.input_tokens.saturating_add(plan_usage.input_tokens);
-                    final_snap.usage.output_tokens = final_snap.usage.output_tokens.saturating_add(plan_usage.output_tokens);
-                    final_snap.usage.total_tokens = final_snap.usage.total_tokens.saturating_add(plan_usage.total_tokens);
+                    final_snap.usage.input_tokens = final_snap
+                        .usage
+                        .input_tokens
+                        .saturating_add(plan_usage.input_tokens);
+                    final_snap.usage.output_tokens = final_snap
+                        .usage
+                        .output_tokens
+                        .saturating_add(plan_usage.output_tokens);
+                    final_snap.usage.total_tokens = final_snap
+                        .usage
+                        .total_tokens
+                        .saturating_add(plan_usage.total_tokens);
                     final_snap.plan = std::mem::take(&mut g.plan);
                     *g = final_snap;
                 }
@@ -6387,7 +6596,10 @@ mod tests {
         assert_eq!((change.added, change.removed), (2, 1));
         assert_eq!(change.diff, "-two\n+three\n+four");
         assert!(file_change("src/a", "same", "same").is_none());
-        assert_eq!(openai_effort("openai-api", "gpt-5", Some("minimal")), Some("minimal"));
+        assert_eq!(
+            openai_effort("openai-api", "gpt-5", Some("minimal")),
+            Some("minimal")
+        );
         assert_eq!(openai_effort("openai-api", "o3", Some("minimal")), None);
         assert_eq!(openai_effort("openai-api", "gpt-4.1", Some("high")), None);
     }
@@ -6879,6 +7091,89 @@ mod tests {
         assert_eq!(anth.tool_calls[0].name, "lsp_diagnostics");
         assert_eq!(anth.tool_calls[0].args["lang"], "rust");
         assert_eq!((anth.input_tokens, anth.output_tokens), (11, 6));
+    }
+
+    #[test]
+    fn incomplete_stream_preserves_partial_text_and_blocks_pending_tool_calls() {
+        let after_text = parse_sse_turn_response(
+            ApiProtocol::OpenAiCompat,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial reply\"}}]}\n",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(after_text.text, "partial reply");
+        assert!(after_text.tool_calls.is_empty());
+        assert!(after_text.incomplete.is_some());
+
+        let after_tool = parse_sse_turn_response(
+            ApiProtocol::OpenAiCompat,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]}}]}\n",
+            |_| {},
+        )
+        .unwrap();
+        assert!(after_tool.tool_calls.is_empty());
+        assert!(after_tool.incomplete.is_some());
+
+        let anth_incomplete = parse_sse_turn_response(
+            ApiProtocol::Anthropic,
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(anth_incomplete.text, "half");
+        assert!(anth_incomplete.incomplete.is_some());
+
+        let gem_incomplete = parse_sse_turn_response(
+            ApiProtocol::Gemini,
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}\n",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(gem_incomplete.text, "half");
+        assert!(gem_incomplete.incomplete.is_some());
+
+        let provider_error = parse_sse_turn_response(
+            ApiProtocol::OpenAiCompat,
+            "data: {\"error\":{\"message\":\"provider exploded\"}}\n",
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(provider_error.contains("provider exploded"));
+
+        let repo = temp_repo("incomplete-stream");
+        let cancelled = AtomicBool::new(false);
+        let snap = run_agent_loop(
+            ApiProtocol::OpenAiCompat,
+            &repo,
+            "company",
+            "sid-incomplete",
+            None,
+            "write a file",
+            3,
+            &cancelled,
+            |_| {
+                Ok(TurnResponse {
+                    text: "partial".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_1".into(),
+                        name: "write_file".into(),
+                        args: json!({ "path": "should-not-exist.txt", "content": "x" }),
+                    }],
+                    input_tokens: 1,
+                    output_tokens: 2,
+                    tool_args_errors: Vec::new(),
+                    incomplete: Some("stream ended early".into()),
+                })
+            },
+            |_, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(snap.status, EngineRunStatus::Incomplete);
+        assert_eq!(snap.text, "partial");
+        assert!(snap.tool_calls.is_empty());
+        assert!(snap.error.is_some());
+        assert!(!repo.join("should-not-exist.txt").exists());
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -7539,7 +7834,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(snapshot.status, EngineRunStatus::Limited);
-        assert_eq!((calls, snapshot.turns, snapshot.max_turns), (limit, limit, limit));
+        assert_eq!(
+            (calls, snapshot.turns, snapshot.max_turns),
+            (limit, limit, limit)
+        );
         assert_eq!(snapshot.tool_calls.len(), limit);
         assert_eq!(snapshot.usage.total_tokens, (limit * 3) as u64);
         assert!(snapshot.text.contains("You can ask KOVA to continue"));
@@ -7552,7 +7850,10 @@ mod tests {
         assert!(is_simple_greeting("  Hello KOVA! "));
         assert_eq!(select_tool_tier("Hi!", Some("auto")), ToolTier::None);
         assert!(!is_simple_greeting("Hi, inspect the repo"));
-        assert_ne!(select_tool_tier("Hi, inspect the repo", Some("auto")), ToolTier::None);
+        assert_ne!(
+            select_tool_tier("Hi, inspect the repo", Some("auto")),
+            ToolTier::None
+        );
         assert!(default_system_prompt_for_tier(ToolTier::None).contains("Reply naturally"));
     }
 
