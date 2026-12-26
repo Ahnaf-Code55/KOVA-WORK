@@ -1,7 +1,7 @@
 # KOVA AGENT v0.9.1
 
 Current release: **`v0.9.1`**
-Repository: https://github.com/Ahnaf-Code55/KOVA-WORK
+Repository: https://github.com/OQVIAN-GROUP/KOVA-WORK
 
 ## What Improved in v0.9.1 (Linux & Windows)
 

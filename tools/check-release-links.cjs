@@ -6,7 +6,7 @@
  *
  * Two modes:
  *   (default) offline — checks RELEASE.md names the package.json version,
- *             points at Ahnaf-Code55/KOVA-WORK, carries no legacy
+ *             points at OQVIAN-GROUP/KOVA-WORK, carries no legacy
  *             Munder-Difflin artifacts/URLs, and any KOVA.AGENT / KOVA.WORK installer names
  *             carry the current version. Also checks docs/llms.txt. Run BEFORE
  *             tagging, when the release assets do not exist yet.
@@ -23,7 +23,7 @@ const root = path.join(__dirname, '..');
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const releaseMd = fs.readFileSync(path.join(root, 'RELEASE.md'), 'utf8');
 
-const repo = 'Ahnaf-Code55/KOVA-WORK';
+const repo = 'OQVIAN-GROUP/KOVA-WORK';
 const repoUrl = `https://github.com/${repo}`;
 const releaseUrl = `${repoUrl}/releases/tag/v${version}`;
 const problems = [];
