@@ -62,7 +62,6 @@ import './settings-page.css';
 
 const CORE_SETTINGS_IDS: ReadonlySet<SettingsSectionId> = new Set([
   'general',
-  'appearance',
   'capabilities',
   'models',
   'repos',
@@ -959,54 +958,8 @@ export default function Settings({
             </section>
           ) : (
             <>
-              {activeSection === 'general' && (
-                <section className="sp-sheet" aria-label="General settings">
-                  <ul className="sp-rows">
-                    <li className="sp-row">
-                      <div className="sp-row-label">
-                        <label className="sp-row-title" htmlFor="sp-relay-sender">Default relay sender name</label>
-                        <p className="sp-row-desc">Pre-filled author name when composing messages in Shared Office Relay chat</p>
-                        <span className="sp-provenance">{provenanceLabel}</span>
-                      </div>
-                      <div className="sp-row-control">
-                        <input
-                          id="sp-relay-sender"
-                          className="sp-input"
-                          type="text"
-                          value={draft.defaultRelaySender}
-                          maxLength={64}
-                          placeholder="Your name"
-                          disabled={saving}
-                          aria-invalid={Boolean(errors.defaultRelaySender)}
-                          aria-describedby={errors.defaultRelaySender ? 'sp-err-sender' : undefined}
-                          onChange={(event) => updateDraft((prev) => ({ ...prev, defaultRelaySender: event.target.value }))}
-                        />
-                        {errors.defaultRelaySender && (
-                          <p id="sp-err-sender" className="sp-field-error" role="alert">{errors.defaultRelaySender}</p>
-                        )}
-                      </div>
-                    </li>
-
-                    {onRunSetupWizard && (
-                      <li className="sp-row">
-                        <div className="sp-row-label">
-                          <span className="sp-row-title">Setup wizard</span>
-                          <p className="sp-row-desc">Re-open first-run onboarding to review provider keys and defaults</p>
-                        </div>
-                        <div className="sp-row-control">
-                          <button type="button" className="sp-btn" onClick={onRunSetupWizard}>
-                            Run setup wizard
-                          </button>
-                        </div>
-                      </li>
-                    )}
-                  </ul>
-                  {renderConfirmStrip('general', 'General')}
-                </section>
-              )}
-
-              {activeSection === 'appearance' && (
-                <section className="sp-sheet" aria-label="Appearance settings">
+              {(activeSection === 'general' || activeSection === 'appearance') && (
+                <section className="sp-sheet" aria-label="General and appearance settings">
                   <div className="sp-theme-cards" role="radiogroup" aria-label="Theme preset">
                     {([
                       ['system', 'System', 'Matches OS theme'],
@@ -1036,30 +989,6 @@ export default function Settings({
                     ))}
                   </div>
                   <ul className="sp-rows">
-                    <li className="sp-row">
-                      <div className="sp-row-label">
-                        <span className="sp-row-title">Theme</span>
-                        <p className="sp-row-desc">Follow your operating system or lock light or dark surfaces across every screen</p>
-                        <span className="sp-provenance">{provenanceLabel}</span>
-                      </div>
-                      <div className="sp-row-control">
-                        <SegmentedControl<ThemeMode>
-                          groupLabel="Theme"
-                          value={draft.theme}
-                          disabled={saving}
-                          options={[
-                            { value: 'system', label: 'System' },
-                            { value: 'light', label: 'Light' },
-                            { value: 'dark', label: 'Dark' },
-                          ]}
-                          onChange={(next) => {
-                            applyTheme(next);
-                            updateDraft((prev) => ({ ...prev, theme: next }));
-                          }}
-                        />
-                      </div>
-                    </li>
-
                     <li className="sp-row">
                       <div className="sp-row-label">
                         <label className="sp-row-title" htmlFor="sp-reduced-motion">Reduce motion</label>
@@ -1099,8 +1028,47 @@ export default function Settings({
                         />
                       </div>
                     </li>
+
+                    <li className="sp-row">
+                      <div className="sp-row-label">
+                        <label className="sp-row-title" htmlFor="sp-relay-sender">Default relay sender name</label>
+                        <p className="sp-row-desc">Pre-filled author name when composing messages in Shared Office Relay chat</p>
+                        <span className="sp-provenance">{provenanceLabel}</span>
+                      </div>
+                      <div className="sp-row-control">
+                        <input
+                          id="sp-relay-sender"
+                          className="sp-input"
+                          type="text"
+                          value={draft.defaultRelaySender}
+                          maxLength={64}
+                          placeholder="Your name"
+                          disabled={saving}
+                          aria-invalid={Boolean(errors.defaultRelaySender)}
+                          aria-describedby={errors.defaultRelaySender ? 'sp-err-sender' : undefined}
+                          onChange={(event) => updateDraft((prev) => ({ ...prev, defaultRelaySender: event.target.value }))}
+                        />
+                        {errors.defaultRelaySender && (
+                          <p id="sp-err-sender" className="sp-field-error" role="alert">{errors.defaultRelaySender}</p>
+                        )}
+                      </div>
+                    </li>
+
+                    {onRunSetupWizard && (
+                      <li className="sp-row">
+                        <div className="sp-row-label">
+                          <span className="sp-row-title">Setup wizard</span>
+                          <p className="sp-row-desc">Re-open first-run onboarding to review provider keys and defaults</p>
+                        </div>
+                        <div className="sp-row-control">
+                          <button type="button" className="sp-btn" onClick={onRunSetupWizard}>
+                            Run setup wizard
+                          </button>
+                        </div>
+                      </li>
+                    )}
                   </ul>
-                  {renderConfirmStrip('appearance', 'Appearance')}
+                  {renderConfirmStrip(activeSection === 'appearance' ? 'appearance' : 'general', activeSection === 'appearance' ? 'Appearance' : 'General')}
                 </section>
               )}
 
