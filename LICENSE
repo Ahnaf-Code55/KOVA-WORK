@@ -1,21 +1,19 @@
-MIT License
+KOVA-WORK Source-Available License (Pre-Launch)
 
-Copyright (c) 2026 OQVIAN (KOVA-WORK modifications)
+Copyright (c) 2026 OQVIAN GROUP. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This source code is provided for viewing and evaluation purposes only
+("Source-Available") until the official launch of KOVA-WORK. Until launch:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. You may view, read, and study the source code for personal, educational,
+   or evaluation purposes.
+2. You may NOT copy, redistribute, modify, sublicense, sell, or create
+   derivative works from this code, in whole or in part.
+3. You may NOT use this code in any product, service, or commercial offering.
+4. You may NOT remove or alter this license notice.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+After official launch, the project will be released under an open-source
+license to be announced at that time. Until then, all rights are reserved
+by OQVIAN GROUP.
+
+For licensing inquiries: contact OQVIAN GROUP.
