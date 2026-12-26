@@ -28,7 +28,10 @@ type DesktopToolStatus = {
   installed: boolean;
   path: string | null;
   doctorOk: boolean;
+  doctorStatus: string | null;
+  doctorIssues: string[];
   doctorSummary: string | null;
+  usable: boolean;
   installHint: string;
 };
 type DirEntryInfo = { name: string; path: string; isDir: boolean; size: number };
@@ -966,12 +969,17 @@ export default function KovaWorkbench({
                   <div key={t.id} className="kwb-card">
                     <div className="kwb-card-head">
                       <span className="kwb-card-title">{t.id === 'deskdive' ? 'DeskDive' : 'Freefall'}</span>
-                      <span className="kwb-badge" data-state={t.installed ? (t.id === 'deskdive' && !t.doctorOk ? 'warn' : 'live') : undefined}>
-                        {!t.installed ? 'Not installed' : t.id === 'deskdive' ? (t.doctorOk ? 'Ready' : 'Check') : 'Installed'}
+                      <span className="kwb-badge" data-state={t.installed ? (t.id === 'deskdive' ? (t.usable ? 'live' : 'warn') : 'live') : undefined}>
+                        {!t.installed ? 'Not installed' : t.id === 'deskdive' ? (t.usable ? 'Ready' : 'Issues') : 'Installed'}
                       </span>
                     </div>
                     {t.path && <div className="kwb-kv"><span>Path</span><code title={t.path}>{t.path}</code></div>}
                     {t.doctorSummary && <div className="kwb-kv"><span>Doctor</span><code title={t.doctorSummary}>{t.doctorSummary}</code></div>}
+                    {t.doctorIssues && t.doctorIssues.length > 0 && (
+                      <ul className="kwb-issues">
+                        {t.doctorIssues.map((iss, i) => <li key={i}>{iss}</li>)}
+                      </ul>
+                    )}
                     {!t.installed && (
                       <div className="kwb-hint-row">
                         <code className="kwb-hint-code" title={t.installHint}>{t.installHint}</code>
