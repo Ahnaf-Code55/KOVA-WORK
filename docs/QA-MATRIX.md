@@ -199,3 +199,63 @@ tests 321 / pass 321 / fail 0
 $ npm --prefix frontend-upgrade run build
 ✓ built in 10.71s
 ```
+
+## v0.9.2 Windows installer smoke (`#295`, 2026-12-27, @hsaif2208-a11y)
+
+Installer smoke of the `v0.9.2` GitHub release (`tag 189d737`, published 2026-12-26) on
+Windows 11 Home 10.0.26300 x64, non-elevated user session, fresh app data (existing
+`%LOCALAPPDATA%\kova-agent` + WebView2 data backed up, first-run tested clean, then restored).
+Evidence: `automations/evidence/issue295-windows-installer-smoke.json`,
+screenshots `automations/evidence/issue295-installed-launch.png` and
+`automations/evidence/issue295-chat-turn-ui.png`.
+
+| Area | Check | Windows | Notes |
+| --- | --- | --- | --- |
+| Release assets | `KOVA.AGENT_0.9.1_x64-setup.exe` / `KOVA.AGENT_0.9.1_x64_en-US.msi` | **DOWNLOADED** | Both unsigned (`NotSigned`). SHA-256 `8DD98F6C…2248BB` (`.exe`) and `ACF3B251…34840D` (`.msi`). **Finding:** v0.9.2 was tagged while `tauri.conf.json` / `Cargo.toml` still say `0.9.1`, so assets, Add/Remove Programs (`DisplayVersion`) and `app_info.version` all report **0.9.1** — filed as **#305**. |
+| NSIS install (`.exe`) | Silent install `/S`, shortcut, registry, uninstall `/S` | **PASS** | Exit 0 → `%LOCALAPPDATA%\KOVA AGENT` (3 files), Start-menu shortcut, uninstall entry. Uninstall exit 0 → dir/shortcut/registry removed. Installed binary PE subsystem = **2 (GUI)**, not console. |
+| MSI install (`.msi`) | Silent per-machine `/qn` | **BLOCKED** (needs elevation) | Exit **1603**: per-machine MSI requires elevation; non-elevated silent run logs `MSI_LUA: Installation UI level is silent, no credential elevation is possible`. Expected, not a defect. |
+| MSI install per-user | `/qn ALLUSERS=2 MSIINSTALLPERUSER=1` | **PASS** | Exit 0 → `%LOCALAPPDATA%\KOVA AGENT`; launched (`KOVA WORK` window, responding); `msiexec /x {A931B89B-…} /qn` exit 0, removed cleanly. |
+| Clean first launch | Fresh app data, packaged `http://tauri.localhost/`, window, no crash | **PASS** | Window class `Tauri Window`, title `KOVA WORK`, `app_info` = `KOVA AGENT 0.9.1 / rust-tauri-v2 / windows / x86_64`. Fresh DBs + WebView2 data created. No Application event-log crashes. Cold first-run window observed within the 12 s watch window. |
+| Console window on first run | Visible console-class windows during launch | **PASS** (launch) | 0 console windows during first launch and warm relaunch. **Regression found on non-launch spawn paths** — see below. |
+| Vault save | `secrets_set` → `secrets_list` → `secrets_delete` via live IPC | **PASS** | `storage: file-vault`, `%APPDATA%\kova-agent\secrets.vault.json`; list shows name without value; delete removes it. Test secret removed afterwards. |
+| Chat turn (no credentials) | Composer send + `engine_run_start` | **PASS** (error path) / **BLOCKED** (live turn) | UI shows actionable `Missing Vault API key 'openrouter_api_key' for 'openrouter-api'. Add it in Settings → Secret vault or switch models. Open Settings` with no crash/hang; IPC returns the analogous `openai_api_key` error. Live model turn **BLOCKED** — no provider keys on a clean host (no fabricated output). |
+| Clean shutdown | `WM_CLOSE` → process exit, orphan WebView2, crash log | **PASS** | Warm launch window in **0.31 s**; exit code **0** in **0.12 s** after close; 0 KOVA-tied `msedgewebview2` leftovers; 0 crash events. |
+| DeskDive discovery on v0.9.2 | Per-user install at `%LOCALAPPDATA%\DeskDive\bin` | **FAIL on v0.9.2** (fixed on main) | v0.9.2 is PATH-only → reports `installed: false` even though DeskDive works. Already fixed on `main` by #292 (`deskdive_in_local_appdata` fallback); not re-filed. |
+| Console flash on spawn paths | `desktop_control_status` (doctor) and `harness_lsp_diagnostics` (ruff) | **FAIL — regression** | `desktop.rs` and `lsp_diag.rs` spawn console-subsystem children without `util::no_window` (`CREATE_NO_WINDOW`): 4 doctor calls → 4 visible `CASCADIA_HOSTING_WINDOW_CLASS` Terminal windows; 2 LSP calls → 2 windows. Baseline (no spawn) → 0. Other unwrapped sites: `lsp_diag.rs` cargo/node/npx/pyright, `harness.rs` powershell/rundll32, `governor.rs` probe. Filed as **#304**. |
+
+### Command log (Windows, v0.9.2 release, 2026-12-27)
+
+```text
+$ gh release download v0.9.2 --pattern "*.exe" --pattern "*.msi"
+KOVA.AGENT_0.9.1_x64-setup.exe        4604447 bytes   NotSigned
+KOVA.AGENT_0.9.1_x64_en-US.msi        6545408 bytes   NotSigned
+
+$ KOVA.AGENT_0.9.1_x64-setup.exe /S        -> exit 0
+  installed: %LOCALAPPDATA%\KOVA AGENT\{kova-agent.exe, ox-ctx.exe, uninstall.exe}
+  DisplayVersion 0.9.1 | PE subsystem 2 (GUI) | Start-menu shortcut created
+
+$ kova-agent.exe  (clean %LOCALAPPDATA% data; CDP :9345)
+  url = http://tauri.localhost/
+  app_info = {"name":"KOVA AGENT","version":"0.9.1","runtime":"rust-tauri-v2","os":"windows","arch":"x86_64"}
+  window = Tauri Window "KOVA WORK" | consoleFlash = [] | crash events = 0
+  secrets_set/file-vault ok | list has name, leaks value = false | delete ok
+  UI chat sent -> toast: Missing Vault API key 'openrouter_api_key' for 'openrouter-api'. ...
+  engine_run_start -> Missing Vault API key 'openai_api_key' for 'openai-api'. ...
+
+$ WM_CLOSE -> exit code 0 in 0.12 s | orphaned KOVA WebView2 = 0 | crash events = 0
+
+$ uninstall.exe /S                         -> exit 0, dir/shortcut/registry removed
+
+$ msiexec /i KOVA.AGENT_0.9.1_x64_en-US.msi /qn          -> 1603 (needs elevation)
+$ msiexec /i KOVA.AGENT_0.9.1_x64_en-US.msi /qn ALLUSERS=2 MSIINSTALLPERUSER=1 -> exit 0
+$ msiexec /x {A931B89B-91A3-440E-98CD-C21C541772D8} /qn  -> exit 0, removed cleanly
+
+# console-flash probe (visible CASCADIA_HOSTING_WINDOW_CLASS windows)
+baseline, deskdive not on PATH + 4x desktop_control_status -> 0
+deskdive on PATH + 4x desktop_control_status              -> 4 Terminal windows
+ruff on PATH + 2x harness_lsp_diagnostics                 -> 2 Windows Terminal windows
+```
+
+**Result: CONDITIONAL PASS** — NSIS/MSI (per-user) install, clean first launch, Vault save, chat-turn
+error path and clean shutdown all pass; live model turn blocked on missing credentials; two focused
+regression issues filed: **#304** (console flash on unwrapped spawns) and **#305** (v0.9.2 installer version mislabel).
