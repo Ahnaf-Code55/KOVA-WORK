@@ -1666,9 +1666,12 @@ fn note_search_loop_brake(
     }
     if is_web_search_soft_block(outcome) {
         *consecutive_fails += 1;
-        if *consecutive_fails >= 2 {
+        let all_backends_failed = outcome
+            .output
+            .contains("Live web search returned no usable results");
+        if *consecutive_fails >= 2 || all_backends_failed {
             outcome.output.push_str(
-                "\n[STOP: web_search returned no usable results repeatedly. Stop calling web_search now and tell the user clearly that live web search was blocked/empty unless Brave Search, Exa, or Tavily is connected in Connectors.]",
+                "\n[STOP: web_search returned no usable results. Stop calling web_search now and tell the user clearly that live web search was blocked/empty unless Brave Search, Exa, or Tavily is connected in Connectors.]",
             );
         }
     } else {
@@ -1701,6 +1704,95 @@ impl Drop for TempBrowserProfile {
     }
 }
 
+fn render_js_browser_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        let suffixes = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Chromium\Application\chrome.exe",
+        ];
+        for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var) {
+                for suffix in suffixes {
+                    out.push(PathBuf::from(&base).join(suffix));
+                }
+            }
+        }
+        out.push(PathBuf::from("chrome.exe"));
+        out.push(PathBuf::from("msedge.exe"));
+        out.push(PathBuf::from("chromium.exe"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ] {
+            out.push(PathBuf::from(path));
+        }
+        out.push(PathBuf::from("google-chrome"));
+        out.push(PathBuf::from("chromium"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for path in [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+            "/snap/bin/chromium",
+        ] {
+            out.push(PathBuf::from(path));
+        }
+        for name in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ] {
+            out.push(PathBuf::from(name));
+        }
+    }
+    out
+}
+
+fn resolve_first_existing_browser(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+fn find_command_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+fn resolve_render_js_browser() -> Result<PathBuf, String> {
+    let candidates = render_js_browser_candidates();
+    if let Some(found) = resolve_first_existing_browser(&candidates) {
+        return Ok(found);
+    }
+    for name in [
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "chrome.exe",
+        "msedge.exe",
+    ] {
+        if let Some(found) = find_command_on_path(name) {
+            return Ok(found);
+        }
+    }
+    Err("No Chrome, Edge, or Chromium executable found for renderJs. Install Chrome/Edge or disable renderJs.".into())
+}
+
 fn run_web_fetch(
     raw_url: &str,
     render_js: bool,
@@ -1714,9 +1806,10 @@ fn run_web_fetch(
     };
 
     if render_js {
+        let browser = resolve_render_js_browser()?;
         let profile = TempBrowserProfile::create()?;
         let resolver_rule = format!("MAP {host} {ip_formatted}, MAP * ~NOTFOUND");
-        let mut cmd = no_window(Command::new("chromium"));
+        let mut cmd = no_window(Command::new(&browser));
         cmd.args([
             "--headless=new",
             "--disable-gpu",
@@ -1747,7 +1840,10 @@ fn run_web_fetch(
                     "Headless Chromium sandbox unavailable; refusing unsafe renderJs fetch ({trimmed})"
                 ));
             }
-            return Err(format!("Headless Chromium failed: {trimmed}"));
+            return Err(format!(
+                "Headless browser ({}) failed: {trimmed}",
+                browser.display()
+            ));
         }
         let raw = String::from_utf8_lossy(&captured.stdout);
         let readable = html_to_readable_text(&raw);
@@ -8170,6 +8266,52 @@ mod tests {
             .unwrap_err()
             .contains("truncated"));
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn render_js_browser_discovery_prefers_existing_candidates_and_reports_actionable_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "kova-browser-test-{}-{}",
+            std::process::id(),
+            TEMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-browser");
+        let found = dir.join("chrome");
+        fs::write(&found, b"fake").unwrap();
+        assert_eq!(
+            resolve_first_existing_browser(&[missing.clone(), found.clone()]),
+            Some(found)
+        );
+        assert_eq!(resolve_first_existing_browser(&[missing]), None);
+        let candidates = render_js_browser_candidates();
+        assert!(
+            candidates
+                .iter()
+                .any(|p| p.to_string_lossy().to_lowercase().contains("chrome"))
+                || candidates
+                    .iter()
+                    .any(|p| p.to_string_lossy().to_lowercase().contains("edge")),
+            "candidate list must include Chrome or Edge"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_loop_brake_stops_immediately_after_all_backends_fail() {
+        let mut fails = 0usize;
+        let mut outcome = ToolOutcome {
+            call_id: "c1".into(),
+            name: "web_search".into(),
+            ok: false,
+            output: "Live web search returned no usable results (DuckDuckGo returned HTTP 202). Stop retrying web_search; connect Brave Search, Exa, or Tavily in Connectors — or use web_fetch with a direct URL.".into(),
+            summary: String::new(),
+            running: false,
+            change: None,
+        };
+        note_search_loop_brake("web_search", &mut outcome, &mut fails);
+        assert_eq!(fails, 1);
+        assert!(outcome.output.contains("[STOP: web_search"));
     }
 
     #[test]
