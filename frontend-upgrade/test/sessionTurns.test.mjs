@@ -212,3 +212,23 @@ test('compactTurns leaves short threads untouched and summarizes older turns whi
   assert.equal(recompacted[0].endSeq, 50);
   assert.deepEqual(recompacted.slice(1).map(t => t.id), ['t-6', 't-7', 't-8', 't-9']);
 });
+
+test('a run paused at a limit stays paused after reopening the chat', () => {
+  globalThis.localStorage = createMemoryStorage();
+  const turn = {
+    id: 'limited-1',
+    mode: 'engine',
+    prompt: 'Run checks',
+    output: 'Reached the model turn limit. You can ask KOVA to continue.',
+    error: '',
+    bin: 'model',
+    status: 'limited',
+    toolCalls: [{ call_id: 'c-1', name: 'read_file', ok: true, output: 'done', summary: 'src/main.tsx' }],
+  };
+  saveSessionTurns('company', 'limited-session', 'engine-limited', [turn]);
+  const saved = loadSessionTurns('company', 'limited-session').turns[0];
+  assert.equal(saved.status, 'limited');
+  assert.equal(saved.error, '');
+  assert.equal(saved.output, turn.output);
+  assert.deepEqual(saved.toolCalls, turn.toolCalls);
+});

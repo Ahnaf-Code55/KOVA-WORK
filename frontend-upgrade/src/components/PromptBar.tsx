@@ -54,6 +54,7 @@ export interface PromptBarModel {
   group?: string;
   tier?: string;
   free?: boolean;
+  efforts?: string[];
   /** Whether this choice can use repository tools or is direct completion only. */
   execution?: 'direct' | 'tools';
   icon?: ReactNode | IconSvgElement;
@@ -83,6 +84,8 @@ export interface PromptBarProps {
   onSend?: (text: string, detail: PromptBarSendDetail) => void | boolean;
   onCommandSelect?: (command: PromptBarCommand) => boolean | void;
   onStop?: () => void;
+  onQueue?: (text: string, detail: PromptBarSendDetail) => boolean;
+  onSteer?: (text: string, detail: PromptBarSendDetail) => boolean;
   onAttach?: () => string | string[] | void | Promise<string | string[] | void>;
   onDetach?: (file: string) => void;
   onDictate?: () => string | void | Promise<string | void>;
@@ -155,7 +158,7 @@ const DEFAULT_MODELS: PromptBarModel[] = [
   { key: 'nova-mini', name: 'Nova Mini', tag: 'Fast' },
   { key: 'nova-2', name: 'Nova 2', tag: 'Legacy' }
 ];
-const DEFAULT_EFFORTS = ['Low', 'Medium', 'High', 'Extra', 'Max'];
+const DEFAULT_EFFORTS: string[] = [];
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 const pathAt = (a: number[], b: number[], t: number) => {
@@ -265,7 +268,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   commands = DEFAULT_COMMANDS,
   models = DEFAULT_MODELS,
   defaultModel = '',
-  efforts = DEFAULT_EFFORTS,
+  efforts: fallbackEfforts = DEFAULT_EFFORTS,
   defaultEffort = '',
   permissionControl,
   onModelChange,
@@ -274,6 +277,8 @@ const PromptBar: React.FC<PromptBarProps> = ({
   onSend,
   onCommandSelect,
   onStop,
+  onQueue,
+  onSteer,
   onAttach,
   onDetach,
   onDictate,
@@ -328,10 +333,9 @@ const PromptBar: React.FC<PromptBarProps> = ({
     }
   });
   const [effortOpen, setEffortOpen] = useState(false);
-  const [selection, setEffortIndex] = useState(() => {
-    const i = efforts.indexOf(defaultEffort);
-    return i >= 0 ? i : Math.max(0, Math.floor((efforts.length - 1) / 2));
-  });
+  const model = models.find(m => m.key === modelKey) ?? models[0];
+  const efforts = model?.efforts ?? fallbackEfforts;
+  const [selection, setEffortIndex] = useState<{ key: string; index: number } | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const [caret, setCaret] = useState<number | null>(null);
   const [active, setActive] = useState(0);
@@ -361,7 +365,6 @@ const PromptBar: React.FC<PromptBarProps> = ({
     if (pulseTimer.current) window.clearTimeout(pulseTimer.current);
   }, []);
 
-  const model = models.find(m => m.key === modelKey) ?? models[0];
   const menuId = useId();
   const token = dismissed || modelOpen || effortOpen ? null : parsePromptToken(draft, caret);
   const open = plusOpen
@@ -420,7 +423,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   const cursor = Math.min(active, Math.max(0, list.length - 1));
   const canSend = draft.trim().length > 0 || attachments.length > 0;
   const armed = busy || canSend;
-  const effortIndex = Math.min(selection, Math.max(0, efforts.length - 1));
+  const effortIndex = Math.min(selection?.key === model?.key ? selection.index : Math.max(0, efforts.indexOf(defaultEffort)), Math.max(0, efforts.length - 1));
   const level = efforts[effortIndex] ?? '';
   const fraction = effortIndex / Math.max(1, efforts.length - 1);
   const maxed = efforts.length > 1 && effortIndex === efforts.length - 1;
@@ -598,7 +601,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
     const next = Math.max(0, Math.min(efforts.length - 1, i));
     if (next === effortIndex) return;
     setEffortDir(next > effortIndex ? 'up' : 'down');
-    setEffortIndex(next);
+    setEffortIndex({ key: model?.key ?? '', index: next });
     triggerPulse();
     latest.current.onEffortChange?.(efforts[next]);
   };
@@ -682,8 +685,9 @@ const PromptBar: React.FC<PromptBarProps> = ({
   };
 
   const send = () => {
-    if (!canSend || busy) return;
-    if (latest.current.onSend?.(draft.trim(), { attachments, model, effort: level }) === false) return;
+    if (!canSend) return;
+    const submit = busy ? onQueue : latest.current.onSend;
+    if (!submit || submit(draft.trim(), { attachments, model, effort: level }) === false) return;
     if (!reduce) {
       setSending(true);
       if (sendTimer.current) window.clearTimeout(sendTimer.current);
@@ -1143,11 +1147,21 @@ const PromptBar: React.FC<PromptBarProps> = ({
               </svg>
             </button>
           ) : (
+            <>
+            {busy && canSend && onSteer && (
+              <button type="button" className="composer-run-btn" onClick={() => {
+                if (onSteer(draft.trim(), { attachments, model, effort: level })) {
+                  if (value !== undefined) onChange?.('');
+                  else setDraft('');
+                  setAttachments([]);
+                }
+              }}>Steer</button>
+            )}
             <button
               type="button"
               className="prompt-bar__send"
               disabled={!armed}
-              aria-label={busy ? 'Stop' : 'Send'}
+              aria-label={busy && canSend && onQueue ? 'Queue message' : busy ? 'Stop' : 'Send'}
               data-armed={armed ? '' : undefined}
               data-pressed={pressed ? '' : undefined}
               onMouseDown={e => e.preventDefault()}
@@ -1156,12 +1170,13 @@ const PromptBar: React.FC<PromptBarProps> = ({
               onPointerCancel={up}
               onPointerLeave={up}
               onClick={() => {
-                if (busy) latest.current.onStop?.();
+                if (busy && !(canSend && onQueue)) latest.current.onStop?.();
                 else send();
               }}
             >
-              <SendGlyph busy={busy} morphDuration={morphDuration} squash={squash} tilt={tilt} />
+              <SendGlyph busy={busy && !(canSend && onQueue)} morphDuration={morphDuration} squash={squash} tilt={tilt} />
             </button>
+            </>
           )}
         </div>
       </div>

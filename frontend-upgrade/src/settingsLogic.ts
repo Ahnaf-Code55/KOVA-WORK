@@ -11,7 +11,6 @@ export type SettingsSectionId =
   | 'workspaces'
   | 'notifications'
   | 'models'
-  | 'budgets'
   | 'harness'
   | 'repos'
   | 'cli'
@@ -173,22 +172,13 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     keywords: ['router', 'llm', 'provider', 'model', 'fast', 'balanced', 'frontier', 'escalate', 'cost', 'latency'],
   },
   {
-    id: 'budgets',
-    group: 'models',
-    label: 'Budgets',
-    description: 'Harness budgets.json caps enforced across autonomous runs',
-    icon: 'wallet',
-    resettable: false,
-    keywords: ['budget', 'turns', 'minutes', 'usd', 'cost', 'spend', 'cap', 'limit'],
-  },
-  {
     id: 'harness',
     group: 'harness',
     label: 'Safety limits',
     description: 'Config guardrails, auto-verification, and non-force worktree defaults',
     icon: 'shield',
     resettable: true,
-    keywords: ['safety', 'guardrail', 'verify', 'worktree', 'force', 'turns', 'duration', 'config'],
+    keywords: ['safety', 'guardrail', 'verify', 'worktree', 'force', 'config'],
   },
   {
     id: 'repos',

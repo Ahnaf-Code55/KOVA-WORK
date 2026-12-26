@@ -19,7 +19,7 @@
 use crate::extensions::build_session_extensions_context;
 use crate::governor::{harness_budget_check, open_breaker_ids, record_breaker_internal};
 use crate::harness::{read_trusted_repos, resolve_trusted_repo_with_list, HarnessLock};
-use crate::providers::{default_providers, lookup_provider_base_url, validate_base_url};
+use crate::providers::{default_providers, is_kilo_auto_free, is_opencode_inference, opencode_session_header, validate_opencode_model, lookup_provider_base_url, validate_base_url};
 use crate::router::{estimate_cost_usd, load_router_config_internal, record_route_outcome_internal, RouteEntry};
 use crate::secrets::read_secret_internal;
 use crate::util::{PrivateTempBody, no_window};
@@ -135,12 +135,34 @@ pub struct AgentRunUsage {
 }
 
 struct RunBuffer {
+    cli_session: Option<String>,
     output: String,
     status: AgentRunStatus,
     usage: Option<AgentRunUsage>,
     done: bool,
     exit_code: Option<i32>,
     error: Option<String>,
+}
+
+fn opencode_event(line: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(event) = serde_json::from_str::<Value>(line) else { return (None, None, None) };
+    let session = event.get("sessionID").and_then(Value::as_str)
+        .filter(|s| valid_opencode_session(s)).map(str::to_owned);
+    let text = (event.get("type").and_then(Value::as_str) == Some("text"))
+        .then(|| event.pointer("/part/text").and_then(Value::as_str).map(str::to_owned)).flatten();
+    let error = (event.get("type").and_then(Value::as_str) == Some("error")).then(|| {
+        let message: String = event.pointer("/error/message").and_then(Value::as_str)
+            .unwrap_or("OpenCode request failed").chars().take(400).collect();
+        match event.pointer("/error/retryAfterMs").and_then(Value::as_u64) {
+            Some(ms) if ms > 0 => format!("{message} Retry after about {} minutes.", ms.div_ceil(60_000)),
+            _ => message,
+        }
+    });
+    (text, error, session)
+}
+
+fn valid_opencode_session(id: &str) -> bool {
+    id.starts_with("ses_") && id.len() <= 96 && id[4..].bytes().all(|b| b.is_ascii_alphanumeric()) && id.len() > 4
 }
 
 struct ActiveRun {
@@ -180,6 +202,7 @@ pub struct AgentRunHandle {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunPoll {
+    pub cli_session: Option<String>,
     pub run_id: String,
     pub status: AgentRunStatus,
     pub text: String,
@@ -372,6 +395,7 @@ pub fn build_http_request(
     let (protocol, raw_base) = protocol_and_default_base(&route.provider)?;
     let base = validate_base_url(&raw_base)?;
     let is_loopback_http = base.starts_with("http://");
+    validate_opencode_model(&base, &route.model)?;
     let max_tokens = max_tokens_for_effort(effort);
 
     let mut headers = vec![
@@ -379,6 +403,13 @@ pub fn build_http_request(
         ("Accept".to_string(), "text/event-stream".to_string()),
     ];
 
+    if is_opencode_inference(&base) {
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| format!("Session ID generation failed: {e}"))?;
+        if let Some(header) = opencode_session_header(&base, &format!("{nonce:?}")) {
+            headers.push(header);
+        }
+    }
     let (url, body) = match protocol {
         ApiProtocol::Anthropic => {
             let key = secret.filter(|s| !s.is_empty()).ok_or("Missing Vault API key for Anthropic route. Save it in Settings → Providers or Vault.")?;
@@ -416,16 +447,13 @@ pub fn build_http_request(
             )
         }
         ApiProtocol::OpenAiCompat => {
-            if !is_loopback_http {
-                let key = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
-                    format!(
-                        "Missing Vault API key for provider '{}'. Save it in Settings → Providers or Vault.",
-                        route.provider
-                    )
-                })?;
+            if let Some(key) = secret.filter(|s| !s.is_empty()) {
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
-            } else if let Some(key) = secret.filter(|s| !s.is_empty()) {
-                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            } else if !is_loopback_http && !is_kilo_auto_free(&base, &route.model) {
+                return Err(format!(
+                    "Missing Vault API key for provider '{}'. Save it in Settings → Providers or Vault.",
+                    route.provider
+                ));
             }
             let mut payload = json!({
                 "model": route.model,
@@ -684,6 +712,7 @@ fn snapshot_from_buffer(run_id: &str, b: &RunBuffer, offset: Option<usize>) -> A
     let off = offset.unwrap_or(0);
     let (chunk, next_offset) = slice_output_from(&b.output, off);
     AgentRunPoll {
+        cli_session: b.cli_session.clone(),
         run_id: run_id.to_string(),
         status: b.status.clone(),
         text: b.output.clone(),
@@ -784,6 +813,7 @@ fn start_direct_api_run(
     let stderr = child.stderr.take();
     let run_id = format!("run-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed));
     let buf = Arc::new(Mutex::new(RunBuffer {
+        cli_session: None,
         output: String::new(),
         status: AgentRunStatus::Running,
         usage: None,
@@ -952,11 +982,28 @@ fn start_cli_run(
     repo_cwd: String,
     prompt: String,
     model: Option<String>,
+    cli_session: Option<String>,
 ) -> Result<AgentRunHandle, String> {
     let ext_ctx = build_session_extensions_context(MAX_EXTENSIONS_CONTEXT_BYTES);
     let bound_prompt = bind_prompt_with_extensions(&prompt, ext_ctx.as_deref(), MAX_CLI_PROMPT_BYTES);
-    let (bin, args) = build_cli_invocation_with_model(&provider_id, &bound_prompt, model.as_deref())?;
-    let trusted_repo = {
+    let free_chat = provider_id == "opencode-sub"
+        && model.as_deref().is_some_and(crate::providers::is_opencode_cli_free_model);
+    let (bin, mut args) = build_cli_invocation_with_model(&provider_id, &bound_prompt, model.as_deref())?;
+    let trusted_repo = if free_chat {
+        // Free models require OpenCode itself. Keep this chat tool-disabled.
+        let dir = crate::util::hive_root()?.join("opencode-chat");
+        crate::util::ensure_private_dir(&dir)?;
+        crate::util::write_json_atomic(&dir.join("opencode.json"), &serde_json::json!({
+            "agents": {"kova-chat": {"mode": "primary", "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
+            "policies": [{"action": "tool.use", "resource": "*", "effect": "deny"}]
+        }), 16 * 1024)?;
+        args.splice(0..1, ["--standalone".into(), "run".into(), "--format".into(), "json".into(),
+            "--agent".into(), "kova-chat".into()]);
+        if let Some(session) = cli_session.as_deref().filter(|s| valid_opencode_session(s)) {
+            args.splice(6..6, ["--session".into(), session.into()]);
+        }
+        dir
+    } else {
         let _g = harness_lock
             .0
             .lock()
@@ -978,6 +1025,7 @@ fn start_cli_run(
     let stderr = child.stderr.take();
     let run_id = format!("run-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed));
     let buf = Arc::new(Mutex::new(RunBuffer {
+        cli_session: None,
         output: String::new(),
         status: AgentRunStatus::Running,
         usage: None,
@@ -1007,6 +1055,18 @@ fn start_cli_run(
         let sig_w = Arc::clone(&sig);
         let handle = thread::spawn(move || {
             let _done = DoneGuard(sig_w);
+            if free_chat {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
+                    let (text, error, session) = opencode_event(&line);
+                    if let Ok(mut guard) = b.lock() {
+                        if let Some(text) = text { append_capped(&mut guard, text.as_bytes()); }
+                        if let Some(error) = error { guard.error = Some(error); }
+                        if session.is_some() { guard.cli_session = session; }
+                    }
+                }
+                return;
+            }
             let mut reader = so;
             let mut chunk = [0u8; 4096];
             loop {
@@ -1034,8 +1094,10 @@ fn start_cli_run(
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if let Ok(mut guard) = b.lock() {
-                            append_capped(&mut guard, &chunk[..n]);
+                        if !free_chat {
+                            if let Ok(mut guard) = b.lock() {
+                                append_capped(&mut guard, &chunk[..n]);
+                            }
                         }
                     }
                 }
@@ -1061,6 +1123,9 @@ fn start_cli_run(
             guard.done = true;
             if wait_cancelled.load(Ordering::Relaxed) {
                 guard.status = AgentRunStatus::Cancelled;
+            } else if free_chat && (guard.error.is_some() || guard.output.is_empty()) {
+                guard.status = AgentRunStatus::Failed;
+                if guard.error.is_none() { guard.error = Some("OpenCode returned no response. Check its connection and free usage limit.".into()); }
             } else if code == Some(0) {
                 guard.status = AgentRunStatus::Completed;
             } else {
@@ -1090,6 +1155,7 @@ pub fn agent_run_start(
     route_id: Option<String>,
     effort: Option<String>,
     model: Option<String>,
+    cli_session: Option<String>,
 ) -> Result<AgentRunHandle, String> {
     if let (Some(ws), Some(route)) = (workspace_id, route_id) {
         if !ws.trim().is_empty() && !route.trim().is_empty() {
@@ -1097,8 +1163,12 @@ pub fn agent_run_start(
         }
     }
     let pid = provider_id.ok_or_else(|| "Provide routeId or providerId".to_string())?;
-    let cwd = repo_cwd.ok_or_else(|| "Provide repoCwd for CLI execution".to_string())?;
-    start_cli_run(state, harness_lock, pid, cwd, prompt, model)
+    let cwd = if pid == "opencode-sub" && model.as_deref().is_some_and(crate::providers::is_opencode_cli_free_model) {
+        repo_cwd.unwrap_or_default()
+    } else {
+        repo_cwd.ok_or_else(|| "Provide repoCwd for CLI execution".to_string())?
+    };
+    start_cli_run(state, harness_lock, pid, cwd, prompt, model, cli_session)
 }
 
 #[tauri::command]
@@ -1203,6 +1273,20 @@ pub fn agent_run_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_json_stream_preserves_text_session_and_quota_errors() {
+        let (text, error, session) = opencode_event(r#"{"type":"text","sessionID":"ses_abc123","part":{"text":"Hello"}}"#);
+        assert_eq!(text.as_deref(), Some("Hello"));
+        assert_eq!(session.as_deref(), Some("ses_abc123"));
+        assert!(error.is_none());
+        let (_, error, _) = opencode_event(r#"{"type":"error","error":{"message":"Free usage limit reached"}}"#);
+        assert_eq!(error.as_deref(), Some("Free usage limit reached"));
+        assert!(!valid_opencode_session("ses_--bad"));
+        assert!(crate::providers::is_opencode_cli_free_model("opencode/big-pickle"));
+        assert!(crate::providers::is_opencode_cli_free_model("opencode/flint-v1.1-free"));
+        assert!(!crate::providers::is_opencode_cli_free_model("opencode/paid"));
+    }
     use crate::router::ModelTier;
 
     fn sample_route(provider: &str, model: &str) -> RouteEntry {
@@ -1246,8 +1330,8 @@ mod tests {
     #[test]
     fn opencode_zen_uses_official_endpoint_and_bearer_header() {
         let key = "zen-secret-key-42";
-        let plan = build_http_request(&sample_route("opencode-zen", "x-preview-f-free"), "hi", None, Some(key)).unwrap();
-        assert_eq!(plan.url, "https://opencode.ai/zen/v1/chat/completions");
+        let plan = build_http_request(&sample_route("opencode-zen", "gpt-5.4-mini"), "hi", None, Some(key)).unwrap();
+        assert_eq!(plan.url, "https://opencode.ai/inference/openai/v1/chat/completions");
         assert!(!plan.is_loopback_http);
         assert!(plan.headers.iter().any(|(k, v)| k == "Authorization" && v == &format!("Bearer {key}")));
 
@@ -1272,6 +1356,26 @@ mod tests {
             assert!(p.url.starts_with(expected_prefix), "{prov} -> {}", p.url);
             assert!(!p.is_loopback_http);
         }
+    }
+
+    #[test]
+    fn only_kilo_auto_free_allows_anonymous_kilo_requests() {
+        let free = sample_route("kilocode-api", "kilo-auto/free");
+        let anonymous = build_http_request(&free, "hi", None, None).unwrap();
+        assert_eq!(
+            anonymous.url,
+            "https://ai-gateway.kilo.ai/api/v1/chat/completions"
+        );
+        assert!(!anonymous.headers.iter().any(|(name, _)| name == "Authorization"));
+
+        let authenticated = build_http_request(&free, "hi", None, Some("test-key")).unwrap();
+        assert!(authenticated.headers.iter().any(|(name, value)| {
+            name == "Authorization" && value == "Bearer test-key"
+        }));
+        let paid = sample_route("kilocode-api", "anthropic/claude-sonnet-4");
+        assert!(build_http_request(&paid, "hi", None, None).is_err());
+        let other_provider = sample_route("openai", "kilo-auto/free");
+        assert!(build_http_request(&other_provider, "hi", None, None).is_err());
     }
 
     #[test]
@@ -1372,6 +1476,7 @@ mod tests {
         assert_eq!(anth_err.error.as_deref(), Some("overloaded"));
 
         let mut empty_200 = RunBuffer {
+            cli_session: None,
             output: String::new(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1384,6 +1489,7 @@ mod tests {
         assert_eq!(empty_200.error.as_deref(), Some("Direct API returned an empty response"));
 
         let mut err_200 = RunBuffer {
+            cli_session: None,
             output: "partial".into(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1396,6 +1502,7 @@ mod tests {
         assert_eq!(err_200.error.as_deref(), Some("bad key [REDACTED]"));
 
         let mut ok_200 = RunBuffer {
+            cli_session: None,
             output: "hello".into(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1440,6 +1547,7 @@ mod tests {
     #[test]
     fn buffer_capping_and_snapshot_offsets_stay_utf8_safe() {
         let mut buf = RunBuffer {
+            cli_session: None,
             output: String::new(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1469,6 +1577,7 @@ mod tests {
     #[test]
     fn timeout_exit_and_error_redaction_mark_run_failed() {
         let mut timed_out = RunBuffer {
+            cli_session: None,
             output: String::new(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1482,6 +1591,7 @@ mod tests {
         assert!(timed_out.error.as_deref().unwrap().contains("timed out"));
 
         let mut failed = RunBuffer {
+            cli_session: None,
             output: String::new(),
             status: AgentRunStatus::Running,
             usage: None,
@@ -1498,6 +1608,7 @@ mod tests {
     fn cancel_marks_run_cancelled_and_reaps_child() {
         let state = AgentExecState::default();
         let buf = Arc::new(Mutex::new(RunBuffer {
+            cli_session: None,
             output: "partial".into(),
             status: AgentRunStatus::Running,
             usage: None,

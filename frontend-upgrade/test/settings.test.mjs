@@ -123,7 +123,9 @@ test('hash parsing, theme resolution, byte formatting, and meta parsing work cle
   assert.equal(parseSettingsSectionFromHash('#other'), null);
   assert.equal(formatSettingsHash('services'), '#settings=services');
   assert.equal(SETTINGS_GROUPS.length, 5);
-  assert.equal(SETTINGS_SECTIONS.length, 18);
+  assert.equal(SETTINGS_SECTIONS.length, 17);
+  assert.equal(parseSettingsSectionFromHash('#settings=budgets'), 'general');
+  assert.equal(filterSettingsSections('Agent runs').length, 0);
   assert.equal(parseSettingsSectionFromHash('#settings=capabilities'), 'capabilities');
   assert.ok(filterSettingsSections('always').some((s) => s.id === 'capabilities'));
   assert.equal(parseSettingsSectionFromHash('#settings=extensions'), 'extensions');

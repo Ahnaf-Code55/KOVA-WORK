@@ -174,6 +174,7 @@ function App() {
   const [homeModel,setHomeModel] = useState(() => savedModel.label);
   const [homeProviderId,setHomeProviderId] = useState<string>(() => savedModel.cliProviderId ?? 'claude-sub');
   const [homeEngineProviderId,setHomeEngineProviderId] = useState(() => savedModel.engineProviderId);
+  const [homeEffort, setHomeEffort] = useState<string | undefined>();
   const [homeEngineModel,setHomeEngineModel] = useState(() => savedModel.engineModel);
   function persistLastModel(next: LastModelSelection) {
     setSavedModel(next);
@@ -283,8 +284,9 @@ function App() {
     }, () => { if (active) setRelayRooms([]); });
     return () => { active = false; };
   }, [available, workspaceId]);
-  function startChatSession(message: string) {
+  function startChatSession(message: string, effort?: string) {
     if (!message.trim()) return;
+    setHomeEffort(effort);
     const hasActive = Boolean(activeSessionId && chatSessions.some(s => s.id === activeSessionId));
     if (!hasActive) {
       const added = prependChatSession(chatSessions, message);
@@ -814,6 +816,7 @@ function App() {
           permissionMode={homePermissionMode}
           engineProviderId={homeEngineProviderId}
           engineModel={homeEngineModel}
+          engineEffort={homeEffort}
           onEngineModelChange={setHomeEngineModel}
           pendingPrompt={homeRunPrompt}
           resetKey={sessionResetTick}
@@ -844,6 +847,7 @@ function App() {
           }}
           onRevertPrompt={prompt => setHomeDraft(prompt)}
         />
+        {section === 'KOVA Agent' && <div id="kova-prompt-approval" />}
         {section === 'KOVA Agent' && <HomeComposer
           draft={homeDraft}
           setDraft={setHomeDraft}

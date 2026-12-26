@@ -25,6 +25,61 @@ use tauri::State;
 
 const MAX_PROVIDERS_JSON_BYTES: u64 = 256 * 1024;
 const MAX_CUSTOM_PROVIDERS: usize = 32;
+const KILO_GATEWAY_URL: &str = "https://ai-gateway.kilo.ai/api/v1";
+
+pub(crate) fn is_opencode_inference(base: &str) -> bool {
+    matches!(base.trim_end_matches('/'),
+        "https://opencode.ai/inference/openai/v1" | "https://opencode.ai/inference/go/openai/v1")
+}
+
+pub(crate) fn is_opencode_cli_free_model(id: &str) -> bool {
+    id.strip_prefix("opencode/").is_some_and(|m| m == "big-pickle" || m.ends_with("-free"))
+        && crate::agent_exec::validate_cli_model(id).is_ok()
+}
+
+fn opencode_cli_free_models() -> Vec<RemoteModelItem> {
+    let Ok(mut child) = no_window(Command::new("opencode"))
+        .arg("models").stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return vec![] };
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut output = String::new();
+        let _ = stdout.take(1024 * 1024).read_to_string(&mut output);
+        output
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return vec![],
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => { let _ = child.kill(); let _ = child.wait(); return vec![]; }
+        }
+    }
+    reader.join().unwrap_or_default().lines().filter(|id| is_opencode_cli_free_model(id))
+        .take(MAX_MODELS_PER_PROVIDER).map(|id| RemoteModelItem {
+            provider_id: "opencode-sub".into(), provider_label: "OpenCode CLI (free chat)".into(),
+            id: id.into(), name: id.trim_start_matches("opencode/").into(), free: true,
+        }).collect()
+}
+
+pub(crate) fn validate_opencode_model(base: &str, model: &str) -> Result<(), String> {
+    if is_opencode_inference(base) && (model == "big-pickle" || model.ends_with("-free") || model.ends_with(":free") || model.ends_with("/free")) {
+        return Err("OpenCode free-tier models require OpenCode CLI. Select a model under OpenCode CLI (free chat), or use Zen/Go for paid API runs.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn opencode_session_header(base: &str, session: &str) -> Option<(String, String)> {
+    is_opencode_inference(base).then(|| (
+        "x-opencode-session".into(),
+        format!("ses_{}", <sha2::Sha256 as sha2::Digest>::digest(session.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()),
+    ))
+}
+
+pub(crate) fn is_kilo_auto_free(base_url: &str, model: &str) -> bool {
+    base_url.trim_end_matches('/') == KILO_GATEWAY_URL && model == "kilo-auto/free"
+}
 
 #[derive(Default)]
 pub struct ProvidersLock(pub Mutex<()>);
@@ -253,12 +308,25 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             id: "opencode-zen".into(),
             label: "OpenCode Zen (API Key)".into(),
             auth_method: AuthMethod::ApiKey,
-            base_url: Some("https://opencode.ai/zen/v1".into()),
+            base_url: Some("https://opencode.ai/inference/openai/v1".into()),
             cli_bin: None,
             secret_name: Some("opencode_api_key".into()),
             env_var: Some("OPENCODE_API_KEY".into()),
             login_command: None,
-            model_hint: Some("x-preview-f-free".into()),
+            model_hint: None,
+            enabled: true,
+            custom: false,
+        },
+        ProviderConfig {
+            id: "opencode-go".into(),
+            label: "OpenCode Go (API Key)".into(),
+            auth_method: AuthMethod::ApiKey,
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            cli_bin: None,
+            secret_name: Some("opencode_api_key".into()),
+            env_var: Some("OPENCODE_API_KEY".into()),
+            login_command: None,
+            model_hint: None,
             enabled: true,
             custom: false,
         },
@@ -435,7 +503,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             id: "kilocode-api".into(),
             label: "Kilo Code Gateway".into(),
             auth_method: AuthMethod::ApiKey,
-            base_url: Some("https://ai-gateway.kilo.ai/api/v1".into()),
+            base_url: Some(KILO_GATEWAY_URL.into()),
             cli_bin: None,
             secret_name: Some("kilocode_api_key".into()),
             env_var: Some("KILO_API_KEY".into()),
@@ -1086,7 +1154,11 @@ fn is_zero_price(val: Option<&Value>) -> bool {
 
 fn models_url_for_provider(provider_id: &str, base: &str) -> String {
     let key_lower = provider_id.to_ascii_lowercase();
-    if key_lower == "ollama-local" {
+    if base == "https://opencode.ai/inference/openai/v1" {
+        "https://opencode.ai/inference/v1/models".into()
+    } else if base == "https://opencode.ai/inference/go/openai/v1" {
+        "https://opencode.ai/inference/go/v1/models".into()
+    } else if key_lower == "ollama-local" {
         let root = base.strip_suffix("/v1").unwrap_or(base);
         format!("{root}/api/tags")
     } else if matches!(key_lower.as_str(), "anthropic" | "anthropic-api") {
@@ -1149,6 +1221,14 @@ fn parse_models_response(
                 continue;
             };
             let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
+            if matches!(provider_id, "opencode-zen" | "opencode-go") {
+                let chat = entry.get("type").and_then(Value::as_str).is_none_or(|t| t == "chat");
+                let cost = entry.pointer("/cost/text");
+                let free_tier = provider_id == "opencode-zen" && (id == "big-pickle"
+                    || id.ends_with("-free")
+                    || cost.is_some_and(|c| is_zero_price(c.pointer("/input/price")) && is_zero_price(c.pointer("/output/price"))));
+                if !chat || free_tier { continue; }
+            }
             if id.is_empty() || !seen.insert(id.to_string()) {
                 continue;
             }
@@ -1299,6 +1379,9 @@ pub fn providers_fetch_models(
     };
 
     let mut all_models = Vec::new();
+    if provider_id.as_deref().is_none_or(|id| id == "opencode-sub") {
+        all_models.extend(opencode_cli_free_models());
+    }
     std::thread::scope(|s| {
         let handles: Vec<_> = targets
             .iter()
@@ -1321,6 +1404,21 @@ pub fn providers_fetch_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_catalog_and_session_use_current_endpoints() {
+        let base = "https://opencode.ai/inference/go/openai/v1";
+        assert!(validate_opencode_model(base, "big-pickle").is_err());
+        assert!(validate_opencode_model(base, "gpt-5.4-mini").is_ok());
+        let header = opencode_session_header(base, "session-a").unwrap();
+        assert_eq!(header.0, "x-opencode-session");
+        assert_eq!(Some(header.clone()), opencode_session_header(base, "session-a"));
+        assert_ne!(Some(header), opencode_session_header(base, "session-b"));
+        assert!(opencode_session_header("https://example.com/v1", "session-a").is_none());
+        let list = r#"{"data":[{"id":"big-pickle","type":"chat"},{"id":"paid","type":"chat"},{"id":"image","type":"image"},{"id":"free","type":"chat","cost":{"text":{"input":{"price":0},"output":{"price":0}}}}]}"#;
+        let models = parse_models_response("opencode-zen", "OpenCode", list).unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["paid"]);
+    }
 
     #[test]
     fn base_url_allows_https_and_loopback_http_only() {

@@ -25,7 +25,7 @@ use crate::governor::{
 use crate::harness::{read_trusted_repos, resolve_trusted_repo_with_list, HarnessLock};
 use crate::lsp_diag::run_lsp_diagnostics_with_trusted;
 use crate::providers::{
-    default_providers, lookup_provider_base_url, lookup_provider_config, validate_base_url,
+    default_providers, is_kilo_auto_free, opencode_session_header, validate_opencode_model, lookup_provider_base_url, lookup_provider_config, validate_base_url,
 };
 use crate::secrets::read_secret_internal;
 use crate::skills_auto::suggest_skills_internal;
@@ -47,16 +47,15 @@ use tauri::State;
 static ENGINE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 static TEMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const DEFAULT_MAX_TURNS: usize = 12;
-const HARD_MAX_TURNS: usize = 25;
+const HARD_MAX_TURNS: usize = 200;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_MATCHES: usize = 50;
 const MAX_STORED_ENGINE_RUNS: usize = 16;
 const MAX_DYNAMIC_MCP_TOOLS: usize = 24;
 const HTTP_TURN_TIMEOUT_SECS: u64 = 90;
-const MAX_IDENTICAL_TOOL_CALLS: usize = 10;
-const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 10;
+const MAX_IDENTICAL_TOOL_CALLS: usize = 3;
+const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 3;
 const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 const MAX_RUN_TOTAL_TOKENS: u64 = 1_000_000;
 const MAX_MESSAGES_CONTEXT_BYTES: usize = 256 * 1024;
@@ -98,6 +97,7 @@ pub enum EngineRunStatus {
     Running,
     AwaitingApproval,
     Completed,
+    Limited,
     Failed,
     Cancelled,
 }
@@ -244,7 +244,7 @@ pub fn requires_approval(mode: PermissionMode, tool_name: &str) -> bool {
 
 fn summarize_tool_call(call: &ToolCall) -> String {
     match call.name.as_str() {
-        "write_file" | "edit_file" | "create_dir" | "delete_file" => call
+        "read_file" | "write_file" | "edit_file" | "create_dir" | "delete_file" | "start_preview" => call
             .args
             .get("path")
             .and_then(Value::as_str)
@@ -289,6 +289,41 @@ fn summarize_tool_call(call: &ToolCall) -> String {
     }
 }
 
+fn file_change_text(root: &Path, rel: &str) -> Option<String> {
+    let path = resolve_contained_path(root, rel, true).ok()?;
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if name.starts_with(".env") || name.contains("secret") || name.ends_with(".pem") || name.ends_with(".key") {
+        return None;
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_WRITE_BYTES as u64 => fs::read_to_string(path).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn file_change(path: &str, before: &str, after: &str) -> Option<FileChange> {
+    let old: Vec<_> = before.lines().collect();
+    let new: Vec<_> = after.lines().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let removed = &old[prefix..old.len() - suffix];
+    let added = &new[prefix..new.len() - suffix];
+    if removed.is_empty() && added.is_empty() { return None; }
+    let diff = removed.iter().map(|line| format!("-{line}"))
+        .chain(added.iter().map(|line| format!("+{line}"))).collect::<Vec<_>>().join("\n");
+    let diff = if looks_like_raw_secret(&diff) { "[redacted]".into() } else { cap_utf8(&diff, 16000) };
+    Some(FileChange { path: path.into(), added: added.len(), removed: removed.len(), diff })
+}
+
+fn activity_summary(call: &ToolCall) -> String {
+    let summary = summarize_tool_call(call);
+    if looks_like_raw_secret(&summary) {
+        return "[redacted]".into();
+    }
+    cap_utf8(&summary, 300)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ToolCall {
     pub id: String,
@@ -302,6 +337,20 @@ pub struct ToolOutcome {
     pub name: String,
     pub ok: bool,
     pub output: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<FileChange>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FileChange {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -345,7 +394,9 @@ pub struct EngineRunSnapshot {
     pub session_id: String,
     pub status: EngineRunStatus,
     pub turns: usize,
+    pub max_turns: usize,
     pub text: String,
+    pub plan: String,
     pub tool_calls: Vec<ToolOutcome>,
     pub usage: EngineUsage,
     pub pending_approval: Option<PendingApproval>,
@@ -398,7 +449,7 @@ pub(crate) fn tool_definitions_openai_with_mcp(dynamic_mcp: &[MountedMcpTool]) -
     let mut tools = vec![
         json!({ "type": "function", "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 file inside the trusted repository (1-indexed line range optional).",
+            "description": "Read a UTF-8 repo file; optional 1-indexed line range.",
             "parameters": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" },
                 "startLine": { "type": "integer" },
@@ -407,7 +458,7 @@ pub(crate) fn tool_definitions_openai_with_mcp(dynamic_mcp: &[MountedMcpTool]) -
         }}),
         json!({ "type": "function", "function": {
             "name": "write_file",
-            "description": "Write or create a UTF-8 file strictly inside the trusted repository (creates parent directories).",
+            "description": "Write a UTF-8 repo file, creating parent directories.",
             "parameters": { "type": "object", "required": ["path", "content"], "properties": {
                 "path": { "type": "string" },
                 "content": { "type": "string" }
@@ -415,7 +466,7 @@ pub(crate) fn tool_definitions_openai_with_mcp(dynamic_mcp: &[MountedMcpTool]) -
         }}),
         json!({ "type": "function", "function": {
             "name": "edit_file",
-            "description": "Replace an exact target snippet inside an existing UTF-8 file in the trusted repository. Ambiguous matches are rejected unless replaceAll is true.",
+            "description": "Replace exact text in a repo file. Reject ambiguous matches unless replaceAll is true.",
             "parameters": { "type": "object", "required": ["path", "target", "replacement"], "properties": {
                 "path": { "type": "string" },
                 "target": { "type": "string" },
@@ -466,10 +517,18 @@ pub(crate) fn tool_definitions_openai_with_mcp(dynamic_mcp: &[MountedMcpTool]) -
         }}),
         json!({ "type": "function", "function": {
             "name": "run_command",
-            "description": "Run an allowlisted command directly (no shell) inside the trusted repository.",
+            "description": "Run a finite allowlisted command in the repository.",
             "parameters": { "type": "object", "required": ["bin"], "properties": {
                 "bin": { "type": "string" },
                 "args": { "type": "array", "items": { "type": "string" } }
+            }}
+        }}),
+        json!({ "type": "function", "function": {
+            "name": "start_preview",
+            "description": "Preview a static site on localhost for 30 minutes.",
+            "parameters": { "type": "object", "required": ["path"], "properties": {
+                "path": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
             }}
         }}),
         json!({ "type": "function", "function": {
@@ -579,7 +638,7 @@ pub(crate) enum ToolTier {
     Full,
 }
 
-const LEAN_CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "run_command"];
+const LEAN_CORE_TOOLS: &[&str] = &["read_file", "write_file", "edit_file", "run_command", "start_preview"];
 
 #[allow(dead_code)]
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -620,12 +679,23 @@ fn current_utc_timestamp() -> String {
     format_utc_timestamp(secs)
 }
 
-/// Zero-cost deterministic tool tier router wired to Settings → Capabilities → Tool access.
-#[allow(dead_code)]
+fn is_simple_greeting(prompt: &str) -> bool {
+    matches!(
+        prompt.trim().trim_end_matches(['!', '?', '.']).trim().to_ascii_lowercase().as_str(),
+        "hi" | "hey" | "hello" | "hiya" | "good morning" | "good afternoon" | "good evening"
+            | "hi kova" | "hey kova" | "hello kova"
+    )
+}
+
+/// Deterministic tool routing for Settings → Capabilities → Tool access.
 pub(crate) fn select_tool_tier(prompt: &str, tool_access: Option<&str>) -> ToolTier {
     let mode = tool_access.unwrap_or("auto").trim().to_ascii_lowercase();
     if mode == "always" {
         return ToolTier::Full;
+    }
+
+    if is_simple_greeting(prompt) {
+        return ToolTier::None;
     }
 
     let lower = prompt.to_ascii_lowercase();
@@ -914,9 +984,9 @@ pub(crate) fn load_instruction_md_context(
 pub(crate) fn default_system_prompt_for_tier(tool_tier: ToolTier) -> &'static str {
     match tool_tier {
         ToolTier::None => {
-            "You are an AI assistant running inside Kova Work (local-first desktop workspace with a Rust tool engine, live web tools, terminal, browser, MCP connectors, and Kits/Canvas).\n\
-             - Answer directly and concisely; match the user's tone and skip filler.\n\
-             - Be honest about the underlying model you are running and what you can verify."
+            "You are KOVA, the assistant inside Kova Work. Reply naturally to greetings and ordinary questions. \
+             If asked what you can do, explain KOVA's chat, coding and workspace capabilities. \
+             Be honest about the model and tools available for this request."
         }
         ToolTier::Lean => {
             "You are a coding agent inside Kova Work with local tools: read_file, write_file, edit_file, run_command.\n\
@@ -927,8 +997,8 @@ pub(crate) fn default_system_prompt_for_tier(tool_tier: ToolTier) -> &'static st
              - Keep replies concise and direct with exact file paths and concrete outcomes. Be honest about the underlying model you are running."
         }
         ToolTier::Full => {
-            "You are KOVA, a capable, direct autonomous agent with full local repo tools, shell execution (run_command), on-demand skills (load_skill), persistent memory (memory_recall / memory_save), live web tools (web_search, web_fetch with optional renderJs), and browser tools (browser_tabs, browser_snapshot, browser_action).\n\
-             - Act immediately with tools instead of hedging or asking unnecessary permission. Run independent tool calls in parallel; prefer dedicated file tools over shell commands.\n\
+            "You are KOVA, a capable, direct autonomous agent with local repo tools, command execution (run_command with a binary and arguments), on-demand skills (load_skill), persistent memory (memory_recall / memory_save), live web tools (web_search, web_fetch with optional renderJs), and browser tools (browser_tabs, browser_snapshot, browser_action).\n\
+             - Reply naturally to greetings and ordinary conversation. For coding tasks, act with the available tools, prefer dedicated file tools, and verify the result. For static website previews use start_preview with the directory containing index.html.\n\
              - Files & paths: read before editing, treat unfamiliar files as user work, keep edits minimal and idiomatic, and verify with tests/builds before claiming done.\n\
              - Memory & skills: check memory_recall when prior context matters, save durable user preferences/lessons with memory_save, and call load_skill(id) when a listed skill matches.\n\
              - Live info: use web_search/web_fetch proactively for current facts, docs, weather, or URLs; compute local times from Current UTC time below.\n\
@@ -2873,6 +2943,48 @@ pub(crate) fn execute_tool_with_runtime(
             );
             Ok(cap_utf8(&combined, MAX_TOOL_OUTPUT_BYTES))
         })(),
+        "start_preview" => (|| -> Result<String, String> {
+            let path = call.args.get("path").and_then(Value::as_str)
+                .ok_or("Preview directory is required")?;
+            let dir = resolve_contained_path(repo_root, path, false)?;
+            let index = resolve_contained_path(repo_root, &dir.join("index.html").to_string_lossy(), false)?;
+            if !dir.is_dir() || !index.is_file() {
+                return Err("Preview directory must contain index.html".into());
+            }
+            let port = call.args.get("port").and_then(Value::as_u64).unwrap_or(8080);
+            if !(1024..=65535).contains(&port) {
+                return Err("Preview port must be between 1024 and 65535".into());
+            }
+            let mut child = no_window(Command::new("python3"))
+                .args(["-u", "-c", include_str!("preview_server.py")])
+                .arg(&dir).arg(port.to_string())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+                .spawn().map_err(|e| format!("Could not start preview with python3: {e}"))?;
+            let stdout = child.stdout.take().ok_or("Could not read preview startup")?;
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(stdout).read_line(&mut line);
+                let _ = tx.send(line);
+            });
+            if !rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|line| line.starts_with("Serving HTTP")) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Preview failed to start on port {port}; try another port or check python3"));
+            }
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(1800);
+                while Instant::now() < deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+            Ok(format!("Preview running at http://127.0.0.1:{port}/ for up to 30 minutes."))
+        })(),
         "run_command" => (|| -> Result<String, String> {
             let mut bin = call
                 .args
@@ -2930,7 +3042,13 @@ pub(crate) fn execute_tool_with_runtime(
                 Some(cancelled),
                 Some(active_child),
             )
-            .map_err(|e| format!("Failed executing '{bin}': {e}"))?;
+            .map_err(|e| {
+                if e.contains("Process timed out") {
+                    format!("Command '{bin}' timed out after 60s. For static sites use start_preview. For static npm projects run the build script and use start_preview on the output directory.")
+                } else {
+                    format!("Failed executing '{bin}': {e}")
+                }
+            })?;
             let trunc_note = if out.stdout_truncated || out.stderr_truncated {
                 "\n…[output stream capped]"
             } else {
@@ -2942,6 +3060,20 @@ pub(crate) fn execute_tool_with_runtime(
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
+            let mut combined = combined;
+            if bin == "npm" && out.status_code != Some(0) && args.first().is_some_and(|arg| arg == "run") {
+                if let Ok(file) = File::open(repo_root.join("package.json")) {
+                    let mut contents = String::new();
+                    if file.take(64 * 1024).read_to_string(&mut contents).is_ok() {
+                        if let Ok(package) = serde_json::from_str::<Value>(&contents) {
+                            if let Some(scripts) = package.get("scripts").and_then(Value::as_object) {
+                                let names = scripts.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+                                combined.push_str(&format!("\nAvailable npm scripts: {names}"));
+                            }
+                        }
+                    }
+                }
+            }
             let capped = cap_utf8(&combined, MAX_TOOL_OUTPUT_BYTES);
             if out.status_code == Some(0) {
                 Ok(capped)
@@ -3175,6 +3307,9 @@ pub(crate) fn execute_tool_with_runtime(
         Ok(output) => ToolOutcome {
             call_id: call.id.clone(),
             name: call.name.clone(),
+            summary: activity_summary(call),
+            running: false,
+            change: None,
             ok: true,
             output: if untrusted {
                 wrap_untrusted_external_data(&call.name, &output)
@@ -3185,6 +3320,9 @@ pub(crate) fn execute_tool_with_runtime(
         Err(err) => ToolOutcome {
             call_id: call.id.clone(),
             name: call.name.clone(),
+            summary: activity_summary(call),
+            running: false,
+            change: None,
             ok: false,
             output: if untrusted {
                 wrap_untrusted_external_data(&call.name, &err)
@@ -3951,6 +4089,13 @@ fn extract_json_error_message(raw: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn openai_effort<'a>(provider: &str, model: &str, effort: Option<&'a str>) -> Option<&'a str> {
+    if provider != "openai-api" || !matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1") {
+        return None;
+    }
+    effort.filter(|e| matches!(*e, "low" | "medium" | "high") || (*e == "minimal" && matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_turn_http(
     protocol: ApiProtocol,
@@ -3963,12 +4108,15 @@ fn dispatch_turn_http(
     secret: Option<&str>,
     expected_key_label: &str,
     provider_label: &str,
+    effort: Option<&str>,
+    session_id: &str,
     cancelled: &AtomicBool,
     active_child: &Arc<Mutex<Option<Child>>>,
     mut on_delta_chunk: impl FnMut(&str),
 ) -> Result<TurnResponse, String> {
     let base = validate_base_url(base_url).map_err(|e| redact_secret(&e, secret))?;
     let is_loopback_http = base.starts_with("http://");
+    validate_opencode_model(&base, model)?;
     let mut headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
         (
@@ -3976,6 +4124,9 @@ fn dispatch_turn_http(
             "text/event-stream, application/json".to_string(),
         ),
     ];
+    if let Some(header) = opencode_session_header(&base, session_id) {
+        headers.push(header);
+    }
     let (url, body) = match protocol {
         ApiProtocol::Gemini => {
             let key = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
@@ -4010,6 +4161,15 @@ fn dispatch_turn_http(
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": gem_contents
             });
+            if provider_label == "gemini-api" && matches!(model, "gemini-2.5-pro" | "gemini-2.5-flash") {
+                let budget = match effort {
+                    Some("low") => Some(1024), Some("medium") => Some(8192),
+                    Some("high") => Some(24576), _ => None,
+                };
+                if let Some(budget) = budget {
+                    payload["generationConfig"] = json!({ "thinkingConfig": { "thinkingBudget": budget } });
+                }
+            }
             if tool_tier != ToolTier::None {
                 payload["tools"] = tool_definitions_gemini_for_tier(dynamic_mcp, tool_tier);
             }
@@ -4031,19 +4191,23 @@ fn dispatch_turn_http(
                 "system": system_prompt,
                 "messages": messages
             });
+            if provider_label == "anthropic-api" && matches!(model, "claude-sonnet-4-6" | "claude-opus-4-6") {
+                if let Some(effort) = effort.filter(|e| matches!(*e, "low" | "medium" | "high" | "max")) {
+                    payload["output_config"] = json!({ "effort": effort });
+                }
+            }
             if tool_tier != ToolTier::None {
                 payload["tools"] = tool_definitions_anthropic_for_tier(dynamic_mcp, tool_tier);
             }
             (format!("{base}/messages"), payload.to_string())
         }
         _ => {
-            if !is_loopback_http {
-                let key = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
-                    format!("Missing Vault API key '{expected_key_label}' for '{provider_label}'. Save it in Settings → Providers or Vault.")
-                })?;
+            if let Some(key) = secret.filter(|s| !s.is_empty()) {
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
-            } else if let Some(k) = secret.filter(|s| !s.is_empty()) {
-                headers.push(("Authorization".into(), format!("Bearer {k}")));
+            } else if !is_loopback_http && !is_kilo_auto_free(&base, model) {
+                return Err(format!(
+                    "Missing Vault API key '{expected_key_label}' for '{provider_label}'. Save it in Settings → Providers or Vault."
+                ));
             }
             let mut full_msgs = vec![json!({ "role": "system", "content": system_prompt })];
             full_msgs.extend_from_slice(messages);
@@ -4053,6 +4217,13 @@ fn dispatch_turn_http(
                 "stream": true,
                 "messages": full_msgs
             });
+            if provider_label == "openai-api" && matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1") {
+                payload.as_object_mut().unwrap().remove("max_tokens");
+                payload["max_completion_tokens"] = json!(32768);
+            }
+            if let Some(effort) = openai_effort(provider_label, model, effort) {
+                payload["reasoning_effort"] = json!(effort);
+            }
             if tool_tier != ToolTier::None {
                 payload["tools"] =
                     filter_tools_for_tier(tool_definitions_openai_with_mcp(dynamic_mcp), tool_tier);
@@ -4174,17 +4345,38 @@ fn dispatch_turn_http(
         on_delta_chunk(&acc.text[last_emitted_len..]);
     }
 
-    // Kill child on stdout EOF if still running before waiting on stderr pipe.
+    // EOF can arrive just before curl exits. Give it time to report its real status.
     let status_res = {
-        let mut slot = active_child.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.take() {
-            Some(mut c) => {
-                if matches!(c.try_wait(), Ok(None)) {
-                    let _ = c.kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut slot = active_child.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(child) = slot.as_mut() else {
+                return Err("Run cancelled".into());
+            };
+            if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                slot.take();
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("Run cancelled".into());
                 }
-                c.wait()
+                return Err("HTTP client did not exit after closing its response. Retry the request.".into());
             }
-            None => return Err("Run cancelled".into()),
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    slot.take();
+                    break Ok(status);
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    slot.take();
+                    break Err(error);
+                }
+                Ok(None) => {}
+            }
+            drop(slot);
+            thread::sleep(Duration::from_millis(10));
         }
     };
     let stderr_text = stderr_rx
@@ -4636,6 +4828,9 @@ fn execute_gated_tool(
             ApprovalDecision::Deny => ToolOutcome {
                 call_id: tc.id.clone(),
                 name: tc.name.clone(),
+                summary: activity_summary(tc),
+                running: false,
+            change: None,
                 ok: false,
                 output: "Tool call denied by user.".into(),
             },
@@ -4867,8 +5062,11 @@ where
     let mut final_text = String::new();
     let mut total_in = 0u64;
     let mut total_out = 0u64;
+    let mut completed_turns = 0;
+    let mut limit_reason = "KOVA paused after reaching its run limit.".to_string();
     let mut consecutive_search_fails: usize = 0;
     let mut identical_call_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut last_read_results: HashMap<(String, String), (String, usize)> = HashMap::new();
     let mut consecutive_tool_fails: HashMap<String, usize> = HashMap::new();
     let mut file_hash_history: HashMap<String, Vec<String>> = HashMap::new();
     let mut saw_untrusted_data = false;
@@ -4911,10 +5109,12 @@ where
                 }
             }
             return Ok(EngineRunSnapshot {
+                plan: String::new(),
                 run_id: String::new(),
                 session_id: session_id.to_string(),
                 status: EngineRunStatus::Cancelled,
                 turns: turn - 1,
+                max_turns: limit,
                 text: final_text,
                 tool_calls: outcomes,
                 usage: EngineUsage {
@@ -4934,24 +5134,24 @@ where
 
         let total_tokens = total_in.saturating_add(total_out);
         if total_tokens >= opts.max_total_tokens {
-            return Err(format!(
-                "Per-run token cap exceeded ({total_tokens}/{} tokens)",
-                opts.max_total_tokens
-            ));
+            limit_reason = "KOVA paused after reaching its run token limit.".to_string();
+            break;
         }
         if opts.enforce_persisted_budget {
             let used_minutes = started_at.elapsed().as_secs_f64() / 60.0;
             let used_cost_usd = estimate_run_cost_usd(total_in, total_out);
-            let budget = harness_budget_check(turn as i64, used_minutes, used_cost_usd)
+            let budget = harness_budget_check(completed_turns as i64, used_minutes, used_cost_usd)
                 .map_err(|e| format!("Budget check failed (failing closed): {e}"))?;
             if !budget.allowed {
-                return Err(format!("Budget exceeded: {}", budget.reason));
+                limit_reason = format!("Reached the run budget: {}.", budget.reason);
+                break;
             }
         }
 
         compact_messages_to_budget(protocol, &mut messages, MAX_MESSAGES_CONTEXT_BYTES);
 
         let resp = call_model(&messages)?;
+        completed_turns = turn;
         total_in = total_in.saturating_add(resp.input_tokens);
         total_out = total_out.saturating_add(resp.output_tokens);
         if !resp.text.is_empty() {
@@ -5010,10 +5210,12 @@ where
                 }
             }
             return Ok(EngineRunSnapshot {
+                plan: String::new(),
                 run_id: String::new(),
                 session_id: session_id.to_string(),
                 status: EngineRunStatus::Completed,
                 turns: turn,
+                max_turns: limit,
                 text: final_text,
                 tool_calls: outcomes,
                 usage: EngineUsage {
@@ -5058,10 +5260,12 @@ where
                     }
                 }
                 return Ok(EngineRunSnapshot {
+                plan: String::new(),
                     run_id: String::new(),
                     session_id: session_id.to_string(),
                     status: EngineRunStatus::Cancelled,
                     turns: turn,
+                    max_turns: limit,
                     text: final_text,
                     tool_calls: outcomes,
                     usage: EngineUsage {
@@ -5087,6 +5291,9 @@ where
                 let outcome = ToolOutcome {
                     call_id: tc.id.clone(),
                     name: tc.name.clone(),
+                    summary: activity_summary(tc),
+                    running: false,
+            change: None,
                     ok: false,
                     output: format!(
                         "Invalid JSON arguments for tool '{}': {parse_err}. If the output was truncated mid-file, write a smaller scaffold first and append sections with edit_file or run_command.",
@@ -5111,8 +5318,8 @@ where
                 *fails += 1;
                 if *fails >= MAX_CONSECUTIVE_TOOL_FAILURES {
                     return Err(format!(
-                        "Loop brake triggered: tool '{}' failed {MAX_CONSECUTIVE_TOOL_FAILURES} consecutive times",
-                        tc.name
+                        "Loop brake triggered: tool '{}' failed {MAX_CONSECUTIVE_TOOL_FAILURES} consecutive times. Last error: {}",
+                        tc.name, cap_utf8(&outcome.output, 1200)
                     ));
                 }
                 turn_outcomes.push(outcome.clone());
@@ -5124,13 +5331,15 @@ where
                 tc.name.clone(),
                 sha256_hex(canonical_args_string(&tc.args).as_bytes()),
             );
-            let repeats = identical_call_counts.entry(call_sig).or_insert(0);
-            *repeats += 1;
-            if *repeats >= MAX_IDENTICAL_TOOL_CALLS {
-                return Err(format!(
-                    "Loop brake triggered: repeated identical tool call '{}' ({MAX_IDENTICAL_TOOL_CALLS} times)",
-                    tc.name
-                ));
+            if tc.name != "read_file" {
+                let repeats = identical_call_counts.entry(call_sig.clone()).or_insert(0);
+                *repeats += 1;
+                if *repeats >= MAX_IDENTICAL_TOOL_CALLS {
+                    return Err(format!(
+                        "Loop brake triggered: repeated identical tool call '{}' ({MAX_IDENTICAL_TOOL_CALLS} times). Inspect the previous result and change the approach before resuming.",
+                        tc.name
+                    ));
+                }
             }
 
             let is_file_edit = matches!(tc.name.as_str(), "write_file" | "edit_file");
@@ -5151,6 +5360,19 @@ where
                 }
             }
 
+            let mut activity = outcomes.clone();
+            activity.push(ToolOutcome {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                summary: activity_summary(tc),
+                running: true,
+                change: None,
+                ok: true,
+                output: String::new(),
+            });
+            on_progress(turn, &final_text, &activity, total_in, total_out);
+
+            let before_text = edit_key.as_deref().and_then(|path| file_change_text(repo_root, path));
             let (mut outcome, executed) = execute_gated_tool(
                 repo_root,
                 workspace_id,
@@ -5165,6 +5387,11 @@ where
                 tc,
                 &mut approve,
             );
+            if outcome.ok {
+                if let (Some(path), Some(before)) = (edit_key.as_deref(), before_text.as_deref()) {
+                    outcome.change = file_change_text(repo_root, path).and_then(|after| file_change(path, before, &after));
+                }
+            }
             if let Some(atom) = opts.last_event_seq {
                 let s = atom.load(Ordering::Relaxed);
                 if s > 0 {
@@ -5186,8 +5413,8 @@ where
                 *fails += 1;
                 if *fails >= MAX_CONSECUTIVE_TOOL_FAILURES {
                     return Err(format!(
-                        "Loop brake triggered: tool '{}' failed {MAX_CONSECUTIVE_TOOL_FAILURES} consecutive times",
-                        tc.name
+                        "Loop brake triggered: tool '{}' failed {MAX_CONSECUTIVE_TOOL_FAILURES} consecutive times. Last error: {}",
+                        tc.name, cap_utf8(&outcome.output, 1200)
                     ));
                 }
             } else {
@@ -5206,13 +5433,32 @@ where
                         }
                         if changed {
                             hist.push(after_hash);
+                            identical_call_counts.retain(|(name, _), _| name != "run_command");
+                            consecutive_tool_fails.remove("run_command");
                         }
                     }
                 }
             }
 
+            let repeated_read = if tc.name == "read_file" && outcome.ok {
+                let hash = sha256_hex(outcome.output.as_bytes());
+                let entry = last_read_results.entry(call_sig).or_insert_with(|| (hash.clone(), 0));
+                if entry.0 != hash {
+                    *entry = (hash, 0);
+                }
+                entry.1 += 1;
+                entry.1 >= MAX_IDENTICAL_TOOL_CALLS
+            } else {
+                false
+            };
             turn_outcomes.push(outcome.clone());
             outcomes.push(outcome);
+            if repeated_read {
+                on_progress(turn, &final_text, &outcomes, total_in, total_out);
+                return Err(format!(
+                    "Loop brake triggered: repeated identical tool call 'read_file' ({MAX_IDENTICAL_TOOL_CALLS} unchanged results)"
+                ));
+            }
         }
 
         // Push assistant message carrying tool calls, then append protocol-matched tool results.
@@ -5291,9 +5537,46 @@ where
         on_progress(turn, &final_text, &outcomes, total_in, total_out);
     }
 
-    Err(format!(
-        "Agent loop reached max turns ({limit}) without final response"
-    ))
+    let notice = format!("{limit_reason} You can ask KOVA to continue in this chat.");
+    if !final_text.is_empty() {
+        final_text.push_str("\n\n");
+    }
+    final_text.push_str(&notice);
+    if let Some(st) = store {
+        if let Ok(conn) = st.0.lock() {
+            if let Ok(ev) = append_event(
+                &conn,
+                session_id,
+                "assistant_message",
+                &json!({ "turn": completed_turns, "text": notice, "stopReason": "run_limit" }).to_string(),
+            ) {
+                last_event_seq = Some(last_event_seq.map_or(ev.seq, |prev| prev.max(ev.seq)));
+                record_event_seq(opts.last_event_seq, ev.seq);
+            }
+        }
+    }
+    Ok(EngineRunSnapshot {
+        plan: String::new(),
+        run_id: String::new(),
+        session_id: session_id.to_string(),
+        status: EngineRunStatus::Limited,
+        turns: completed_turns,
+        max_turns: limit,
+        text: final_text,
+        tool_calls: outcomes,
+        usage: EngineUsage {
+            input_tokens: total_in,
+            output_tokens: total_out,
+            total_tokens: total_in.saturating_add(total_out),
+        },
+        pending_approval: None,
+        permission_mode,
+        error: None,
+        done: true,
+        fallback_from,
+        max_tokens_budget: opts.max_total_tokens,
+        last_event_seq,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5344,26 +5627,37 @@ pub(crate) fn start_engine_run_inner(
     tool_access: Option<String>,
     harness_lock: Option<&HarnessLock>,
     capabilities: Option<EngineCapabilities>,
+    effort: Option<String>,
 ) -> Result<EngineRunHandle, String> {
+    let effort = effort.map(|e| e.to_ascii_lowercase());
     if prompt.trim().is_empty() {
         return Err("Prompt cannot be empty".into());
     }
-    let trusted = read_trusted_repos()?;
-    // Hold the harness lock only for the trusted-repo trust check, then release
-    // it before any SQLite/keyring I/O (session creation, secret resolution).
-    let trusted_repo = match harness_lock {
-        Some(lock) => {
-            let _g = lock.0.lock().map_err(|_| "harness lock poisoned")?;
-            resolve_trusted_repo_with_list(Some(repo_cwd.clone()), &trusted)?
+    let greeting = is_simple_greeting(&prompt);
+    let requested_tier = select_tool_tier(&prompt, tool_access.as_deref());
+    let chat_without_folder = repo_cwd.trim().is_empty()
+        && select_tool_tier(&prompt, Some("auto")) == ToolTier::None;
+    let trusted_repo = if chat_without_folder {
+        PathBuf::new()
+    } else {
+        let trusted = read_trusted_repos()?;
+        // Release the harness lock before SQLite or keyring I/O.
+        match harness_lock {
+            Some(lock) => {
+                let _g = lock.0.lock().map_err(|_| "harness lock poisoned")?;
+                resolve_trusted_repo_with_list(Some(repo_cwd), &trusted)?
+            }
+            None => resolve_trusted_repo_with_list(Some(repo_cwd), &trusted)?,
         }
-        None => resolve_trusted_repo_with_list(Some(repo_cwd.clone()), &trusted)?,
     };
     let (protocol, base_url) = resolve_engine_provider(&provider)?;
-    let budget = harness_budget_check(1, 0.0, 0.05)
+    let budget = harness_budget_check(0, 0.0, 0.0)
         .map_err(|e| format!("Budget check failed (failing closed): {e}"))?;
     if !budget.allowed {
         return Err(format!("Budget exceeded: {}", budget.reason));
     }
+    let saved_limit = (budget.remaining_turns as usize).min(HARD_MAX_TURNS);
+    let turns = max_turns.map_or(saved_limit, |requested| requested.clamp(1, saved_limit));
     let held_half_open_probe = match try_acquire_breaker_slot(&provider, Some(120_000)) {
         Ok(is_probe) => is_probe,
         Err(secs) => {
@@ -5424,8 +5718,15 @@ pub(crate) fn start_engine_run_inner(
     };
 
     let caps = capabilities.unwrap_or_default();
-    let _ = tool_access;
-    let tool_tier = ToolTier::Full;
+    let tool_tier = if greeting || chat_without_folder {
+        ToolTier::None
+    } else {
+        match requested_tier {
+            // A continuation can refer to previously inspected files without naming them again.
+            ToolTier::None if !initial_history.is_empty() => ToolTier::Full,
+            tier => tier,
+        }
+    };
     let default_base_prompt = default_system_prompt_for_tier(tool_tier);
     let custom_base = system_prompt_override
         .map(|s| {
@@ -5440,11 +5741,12 @@ pub(crate) fn start_engine_run_inner(
         custom_base.unwrap_or_else(|| default_base_prompt.to_string()),
         format!(
             "Environment:\n- Working directory: {}\n- Platform: {}\n- Current UTC time: {}",
-            trusted_repo.display(),
+            if trusted_repo.as_os_str().is_empty() { "No folder selected".into() } else { trusted_repo.to_string_lossy() },
             std::env::consts::OS,
             current_utc_timestamp()
         ),
         UNTRUSTED_DATA_SECURITY_RULE.to_string(),
+        "For substantial tasks, provide a brief user-facing plan before acting. Wrap the plan in <plan> and </plan>, then perform the task. Describe intended steps and checks in one or two sentences. Keep private reasoning internal. Update the plan only when the approach changes.".to_string(),
     ];
     if tool_tier == ToolTier::Full {
         if caps.mcp_binding {
@@ -5479,7 +5781,12 @@ pub(crate) fn start_engine_run_inner(
     let system_prompt = system_parts.join("\n\n");
     let (secret, expected_key_label, effective_secret_name) =
         resolve_provider_secret(&provider, secret_name.as_deref());
-    if secret.is_none() && effective_secret_name.is_some() && !is_local_endpoint(&base_url) {
+    let kilo_auto_free = protocol == ApiProtocol::OpenAiCompat && is_kilo_auto_free(&base_url, &model);
+    if secret.is_none()
+        && effective_secret_name.is_some()
+        && !is_local_endpoint(&base_url)
+        && !kilo_auto_free
+    {
         return Err(format!(
             "Missing Vault API key '{expected_key_label}' for '{provider}'. Add it in Settings → Secret vault or switch models."
         ));
@@ -5490,10 +5797,12 @@ pub(crate) fn start_engine_run_inner(
     let mode = permission_mode.unwrap_or_default();
     let initial_seq = (prior_head_seq > 0).then_some(prior_head_seq);
     let snap = Arc::new(Mutex::new(EngineRunSnapshot {
+        plan: String::new(),
         run_id: run_id.clone(),
         session_id: sid.clone(),
         status: EngineRunStatus::Running,
         turns: 0,
+        max_turns: turns,
         text: String::new(),
         tool_calls: Vec::new(),
         usage: EngineUsage {
@@ -5546,7 +5855,6 @@ pub(crate) fn start_engine_run_inner(
     let saw_untrusted_approve = Arc::clone(&saw_untrusted_t);
     let run_id_t = run_id.clone();
     let sid_t = sid.clone();
-    let turns = max_turns.unwrap_or(DEFAULT_MAX_TURNS);
     let store_worker = store_state.clone();
     // Transfer probe lease ownership into worker thread.
     let worker_holds_probe = probe_guard.active;
@@ -5596,6 +5904,34 @@ pub(crate) fn start_engine_run_inner(
             }
         }
 
+        // Generate a short public plan when the user requests planning or a tool task starts.
+        let wants_plan = tool_tier != ToolTier::None
+            || prompt.to_ascii_lowercase().contains("think first")
+            || prompt.to_ascii_lowercase().contains("plan first");
+        let mut plan_usage = EngineUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+        if wants_plan && !cancel_t.load(Ordering::Relaxed) {
+            let plan_messages = vec![json!({ "role": "user", "content": format!("Task to plan:\n{prompt}") })];
+            let plan_snap = Arc::clone(&snap_t);
+            let result = dispatch_turn_http(
+                protocol, &base_url, &model,
+                "Write a brief public plan for the user's task in one or two sentences. Describe intended actions and verification. Return only the plan.",
+                &plan_messages, &[], ToolTier::None, secret.as_deref(),
+                &expected_key_label, &provider, effort.as_deref(), &sid_t, &cancel_t, &child_t,
+                move |chunk| {
+                    if let Ok(mut snap) = plan_snap.lock() {
+                        if snap.plan.len() + chunk.len() <= 4096 {
+                            snap.plan.push_str(chunk);
+                        }
+                    }
+                },
+            );
+            if let Ok(response) = result {
+                plan_usage.input_tokens = response.input_tokens;
+                plan_usage.output_tokens = response.output_tokens;
+                plan_usage.total_tokens = response.input_tokens.saturating_add(response.output_tokens);
+            }
+        }
+
         let run_once = |attempt_protocol: ApiProtocol,
                         attempt_base_url: &str,
                         attempt_model: &str,
@@ -5607,7 +5943,7 @@ pub(crate) fn start_engine_run_inner(
                         fallback_from: Option<&str>| {
             let opts = LoopOptions {
                 active_child: &child_t,
-                max_total_tokens: MAX_RUN_TOTAL_TOKENS,
+                max_total_tokens: MAX_RUN_TOTAL_TOKENS.saturating_sub(plan_usage.total_tokens),
                 enforce_persisted_budget: true,
                 saw_untrusted_flag: Some(&saw_untrusted_t),
                 skip_initial_user_prompt_event,
@@ -5680,7 +6016,7 @@ pub(crate) fn start_engine_run_inner(
                     let snap_delta = Arc::clone(&snap_t);
                     let emitted_flag = Arc::clone(&emitted_assistant_text);
                     let mut turn_text_cleared = false;
-                    dispatch_turn_http(
+                    let response = dispatch_turn_http(
                         attempt_protocol,
                         attempt_base_url,
                         attempt_model,
@@ -5691,6 +6027,8 @@ pub(crate) fn start_engine_run_inner(
                         attempt_secret,
                         attempt_key_label,
                         attempt_provider_label,
+                        effort.as_deref(),
+                        &sid_t,
                         &cancel_t,
                         &child_t,
                         move |delta_chunk| {
@@ -5716,7 +6054,11 @@ pub(crate) fn start_engine_run_inner(
                                 }
                             }
                         },
-                    )
+                    )?;
+                    if tool_tier == ToolTier::None && !response.tool_calls.is_empty() {
+                        return Err("The model requested a tool during a chat-only reply.".into());
+                    }
+                    Ok(response)
                 },
                 |turn, text, outcomes, in_tok, out_tok| {
                     completed_turns.fetch_max(turn, Ordering::Relaxed);
@@ -5726,9 +6068,9 @@ pub(crate) fn start_engine_run_inner(
                         g.text = text.to_string();
                         g.tool_calls = outcomes.to_vec();
                         g.usage = EngineUsage {
-                            input_tokens: in_tok,
-                            output_tokens: out_tok,
-                            total_tokens: in_tok.saturating_add(out_tok),
+                            input_tokens: in_tok.saturating_add(plan_usage.input_tokens),
+                            output_tokens: out_tok.saturating_add(plan_usage.output_tokens),
+                            total_tokens: in_tok.saturating_add(out_tok).saturating_add(plan_usage.total_tokens),
                         };
                         if latest_seq > 0 {
                             g.last_event_seq = Some(latest_seq);
@@ -5753,7 +6095,7 @@ pub(crate) fn start_engine_run_inner(
         let mut active_fallback_from: Option<String> = None;
 
         // Record primary outcome before evaluating fallback so a tripped breaker is reflected immediately.
-        let primary_ok = matches!(res, Ok(ref s) if s.status == EngineRunStatus::Completed);
+        let primary_ok = matches!(res, Ok(ref s) if matches!(s.status, EngineRunStatus::Completed | EngineRunStatus::Limited));
         if !cancel_t.load(Ordering::Relaxed) {
             let should_record = match &res {
                 Ok(_) => true,
@@ -5767,7 +6109,9 @@ pub(crate) fn start_engine_run_inner(
 
         // Single automatic fallback on retryable 429/5xx/unavailable turn-1 error before any assistant output text.
         if let Err(ref primary_err) = res {
-            let can_fallback = !cancel_t.load(Ordering::Relaxed)
+            // A free-only model selection must stay free if the gateway is unavailable.
+            let can_fallback = !kilo_auto_free
+                && !cancel_t.load(Ordering::Relaxed)
                 && is_retryable_fallback_error(primary_err)
                 && completed_turns.load(Ordering::Relaxed) == 0
                 && !emitted_assistant_text.load(Ordering::Relaxed)
@@ -5838,7 +6182,7 @@ pub(crate) fn start_engine_run_inner(
                                     true,
                                     active_fallback_from.as_deref(),
                                 );
-                                let fb_ok = matches!(res, Ok(ref s) if s.status == EngineRunStatus::Completed);
+                                let fb_ok = matches!(res, Ok(ref s) if matches!(s.status, EngineRunStatus::Completed | EngineRunStatus::Limited));
                                 if !cancel_t.load(Ordering::Relaxed) {
                                     let should_record = match &res {
                                         Ok(_) => true,
@@ -5877,6 +6221,10 @@ pub(crate) fn start_engine_run_inner(
                                 .map_or(latest_seq, |prev| prev.max(latest_seq)),
                         );
                     }
+                    final_snap.usage.input_tokens = final_snap.usage.input_tokens.saturating_add(plan_usage.input_tokens);
+                    final_snap.usage.output_tokens = final_snap.usage.output_tokens.saturating_add(plan_usage.output_tokens);
+                    final_snap.usage.total_tokens = final_snap.usage.total_tokens.saturating_add(plan_usage.total_tokens);
+                    final_snap.plan = std::mem::take(&mut g.plan);
                     *g = final_snap;
                 }
                 Err(e) => {
@@ -5969,6 +6317,7 @@ pub fn engine_run_start(
     system_prompt: Option<String>,
     tool_access: Option<String>,
     capabilities: Option<EngineCapabilities>,
+    effort: Option<String>,
 ) -> Result<EngineRunHandle, String> {
     start_engine_run_inner(
         engine_state.inner(),
@@ -5986,6 +6335,7 @@ pub fn engine_run_start(
         tool_access,
         Some(&harness_lock),
         capabilities,
+        effort,
     )
 }
 
@@ -6029,6 +6379,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kova-eng-test-{tag}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn activity_changes_and_effort_are_model_scoped() {
+        let change = file_change("src/a", "one\ntwo", "one\nthree\nfour").unwrap();
+        assert_eq!((change.added, change.removed), (2, 1));
+        assert_eq!(change.diff, "-two\n+three\n+four");
+        assert!(file_change("src/a", "same", "same").is_none());
+        assert_eq!(openai_effort("openai-api", "gpt-5", Some("minimal")), Some("minimal"));
+        assert_eq!(openai_effort("openai-api", "o3", Some("minimal")), None);
+        assert_eq!(openai_effort("openai-api", "gpt-4.1", Some("high")), None);
     }
 
     #[test]
@@ -6239,8 +6600,8 @@ mod tests {
         }];
         let base_tools = tool_definitions_openai();
         let with_mcp = tool_definitions_openai_with_mcp(&mounted);
-        assert_eq!(base_tools.as_array().unwrap().len(), 20);
-        assert_eq!(with_mcp.as_array().unwrap().len(), 21);
+        assert_eq!(base_tools.as_array().unwrap().len(), 21);
+        assert_eq!(with_mcp.as_array().unwrap().len(), 22);
         for required in [
             "edit_file",
             "create_dir",
@@ -6805,8 +7166,8 @@ mod tests {
         let lean_tools = filter_tools_for_tier(tool_definitions_openai(), ToolTier::Lean);
         let full_tools = filter_tools_for_tier(tool_definitions_openai(), ToolTier::Full);
         assert_eq!(none_tools.as_array().unwrap().len(), 0);
-        assert_eq!(lean_tools.as_array().unwrap().len(), 4);
-        assert_eq!(full_tools.as_array().unwrap().len(), 20);
+        assert_eq!(lean_tools.as_array().unwrap().len(), 5);
+        assert_eq!(full_tools.as_array().unwrap().len(), 21);
         assert!(is_read_only_tool("load_skill") && is_untrusted_external_tool("load_skill"));
         let lean_est_tokens = lean_tools.to_string().len() / 4;
         assert!(
@@ -7145,6 +7506,57 @@ mod tests {
     }
 
     #[test]
+    fn model_turn_limit_preserves_work_when_read_results_change() {
+        let repo = temp_repo("turn-limit-progress");
+        let cancelled = AtomicBool::new(false);
+        let limit = MAX_IDENTICAL_TOOL_CALLS + 2;
+        let mut calls = 0;
+        let snapshot = run_agent_loop(
+            ApiProtocol::OpenAiCompat,
+            &repo,
+            "company",
+            "limit-progress",
+            None,
+            "Inspect a file that changes.",
+            limit,
+            &cancelled,
+            |_| {
+                calls += 1;
+                fs::write(repo.join("progress.txt"), format!("progress {calls}")).unwrap();
+                Ok(plain_turn_response(
+                    String::new(),
+                    vec![ToolCall {
+                        id: format!("read-{calls}"),
+                        name: "read_file".into(),
+                        args: json!({ "path": "progress.txt" }),
+                    }],
+                    2,
+                    1,
+                ))
+            },
+            |_, _, _, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.status, EngineRunStatus::Limited);
+        assert_eq!((calls, snapshot.turns, snapshot.max_turns), (limit, limit, limit));
+        assert_eq!(snapshot.tool_calls.len(), limit);
+        assert_eq!(snapshot.usage.total_tokens, (limit * 3) as u64);
+        assert!(snapshot.text.contains("You can ask KOVA to continue"));
+        assert!(snapshot.done && snapshot.error.is_none());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn greetings_are_distinct_from_requests_that_need_tools() {
+        assert!(is_simple_greeting("  Hello KOVA! "));
+        assert_eq!(select_tool_tier("Hi!", Some("auto")), ToolTier::None);
+        assert!(!is_simple_greeting("Hi, inspect the repo"));
+        assert_ne!(select_tool_tier("Hi, inspect the repo", Some("auto")), ToolTier::None);
+        assert!(default_system_prompt_for_tier(ToolTier::None).contains("Reply naturally"));
+    }
+
+    #[test]
     fn per_run_token_cap_and_message_compaction_enforce_limits() {
         let repo = temp_repo("tokcap");
         fs::write(repo.join("f.txt"), "ok").unwrap();
@@ -7189,8 +7601,10 @@ mod tests {
             },
             |_, _, _, _, _| {},
         )
-        .unwrap_err();
-        assert!(err.contains("token cap exceeded"), "got: {err}");
+        .unwrap();
+        assert_eq!(err.status, EngineRunStatus::Limited);
+        assert!(err.text.contains("run token limit"));
+        assert_eq!(err.tool_calls.len(), 1);
         assert_eq!(step, 1);
 
         // Message compaction shrinks oldest tool outputs while keeping latest intact

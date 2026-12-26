@@ -17,12 +17,13 @@ export type SavedTurn = {
   endSeq?: number;
   fallbackFrom?: string;
   maxTokensBudget?: number;
-  toolCalls?: { call_id: string; name: string; ok: boolean; output: string }[];
+  plan?: string;
+  toolCalls?: { call_id: string; name: string; ok: boolean; output: string; summary?: string; running?: boolean; change?: { path: string; added: number; removed: number; diff: string } }[];
   usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
   chainStatus?: 'ok' | 'broken' | 'error';
   startedAt?: number;
   durationMs?: number;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'limited' | 'error';
 };
 
 export type SavedSessionThread = {
@@ -53,11 +54,17 @@ function sanitizeToolCalls(raw: unknown): SavedTurn['toolCalls'] {
     typeof (tc as Record<string, unknown>).output === 'string'
   )).map(tc => {
     const t = tc as Record<string, unknown>;
+    const change = t.change && typeof t.change === 'object' ? t.change as Record<string, unknown> : null;
     return {
       call_id: String(t.call_id).slice(0, 120),
       name: String(t.name).slice(0, 80),
       ok: Boolean(t.ok),
       output: String(t.output).slice(0, MAX_SAVED_TOOL_OUTPUT),
+      ...(typeof t.summary === 'string' ? { summary: t.summary.slice(0, 300) } : {}),
+      ...(change && typeof change.path === 'string' &&
+        typeof change.added === 'number' && Number.isSafeInteger(change.added) && change.added >= 0 &&
+        typeof change.removed === 'number' && Number.isSafeInteger(change.removed) && change.removed >= 0 && typeof change.diff === 'string'
+        ? { change: { path: change.path.slice(0, 1024), added: change.added, removed: change.removed, diff: change.diff.slice(0, 16000) } } : {}),
     };
   });
 }
@@ -84,7 +91,7 @@ function sanitizeTurn(raw: unknown): SavedTurn | null {
   if (typeof r.id !== 'string' || typeof r.prompt !== 'string') return null;
   const mode = r.mode === 'cli' ? 'cli' : 'engine';
   const interrupted = r.status === 'running';
-  const rawStatus = r.status === 'done' || r.status === 'error' ? r.status : interrupted ? 'error' : 'done';
+  const rawStatus = r.status === 'done' || r.status === 'limited' || r.status === 'error' ? r.status : interrupted ? 'error' : 'done';
   const rawError = typeof r.error === 'string' ? r.error : '';
   const errorText = interrupted ? (rawError.trim() ? rawError : 'Interrupted') : rawError;
   const toolCalls = sanitizeToolCalls(r.toolCalls);
@@ -107,6 +114,7 @@ function sanitizeTurn(raw: unknown): SavedTurn | null {
     endSeq: sanitizeEndSeq(r.endSeq),
     fallbackFrom: sanitizeFallbackFrom(r.fallbackFrom),
     maxTokensBudget: sanitizeMaxTokensBudget(r.maxTokensBudget),
+    plan: typeof r.plan === 'string' ? r.plan.slice(0, 4096) : undefined,
     toolCalls,
     usage,
     chainStatus: r.chainStatus === 'ok' || r.chainStatus === 'broken' || r.chainStatus === 'error' ? r.chainStatus : undefined,

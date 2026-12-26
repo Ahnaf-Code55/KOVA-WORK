@@ -18,9 +18,9 @@ export type CapabilityGroup = 'Workbench' | 'Agent & Tools' | 'Interface';
 export type ToolAccessMode = 'auto' | 'on_demand' | 'always';
 
 export const TOOL_ACCESS_OPTIONS: ReadonlyArray<{ id: ToolAccessMode; label: string; description: string }> = [
-  { id: 'auto', label: 'Auto', description: '0 tools on chat, 4 core tools on coding (~300 tok), all 16+ (incl. live web) when needed' },
-  { id: 'on_demand', label: 'On demand', description: 'Only expand beyond 4 core tools when explicitly referenced with @, /, or tool names' },
-  { id: 'always', label: 'Always available', description: 'Keep every enabled built-in and MCP tool mounted on every turn' },
+  { id: 'auto', label: 'Auto', description: 'Answer simple chat directly and load tools for coding, research or a follow-up task' },
+  { id: 'on_demand', label: 'On demand', description: 'Load tools from the request, with explicit @ and / references opening the full tool set' },
+  { id: 'always', label: 'Always available', description: 'Keep tools available for every task. Simple greetings still get a direct reply.' },
 ];
 
 export type CapabilityMeta = {
@@ -119,7 +119,7 @@ export type CapabilitiesState = Record<CapabilityId, boolean> & {
 };
 
 export function defaultCapabilities(): CapabilitiesState {
-  const out = { toolAccess: 'always' as ToolAccessMode } as CapabilitiesState;
+  const out = { toolAccess: 'auto' as ToolAccessMode } as CapabilitiesState;
   for (const item of CAPABILITY_CATALOG) out[item.id] = item.defaultEnabled;
   return out;
 }

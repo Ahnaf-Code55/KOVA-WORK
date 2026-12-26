@@ -1101,3 +1101,53 @@
   letter-spacing: 0.01em;
   white-space: nowrap;
 }
+
+.kova-activity-item {
+  margin: 5px 0;
+  min-width: 0;
+}
+.kova-activity-item summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.kova-activity-item pre {
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.kova-file-changes {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 10px 14px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.kova-file-changes > summary { cursor: pointer; font-weight: 600; }
+.kova-file-changes > summary span { float: right; font-weight: 400; }
+.change-added { color: #299668; }
+.change-removed { color: #d65e56; }
+
+.kova-activity-item summary > span:first-child { display: inline-flex; width: 16px; align-items: center; vertical-align: middle; }
+.kova-activity-item { margin: 0; }
+.kova-activity-item summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  list-style: none;
+  min-height: 30px;
+}
+.kova-activity-item summary::-webkit-details-marker { display: none; }
+.kova-activity-item summary > span:first-child { flex: 0 0 16px; }
+.kova-activity-item summary .kova-activity-text,
+.kova-activity-item summary .kova-activity-file { display: inline; width: auto; }
+.kova-activity-file { text-decoration: underline dotted; text-underline-offset: 3px; }
+.kova-activity-item summary b { font-weight: 400; }
+.kova-thinking-activity { margin-top: 6px; color: var(--muted); font-size: 13px; }

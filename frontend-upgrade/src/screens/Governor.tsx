@@ -6,7 +6,6 @@ import {
   formatEpochMs,
   isAgentBreaker,
   isAgentCardMatchResult,
-  isBudgetCheckResult,
   isCliStatus,
   isReflectionEntry,
   isRouterEstimateResult,
@@ -14,7 +13,6 @@ import {
   isRouterConfig,
   isRunnerRetryPlanResult,
   parseAgentCardMatchResult,
-  parseBudgetConfig,
   parseRouterConfig,
   parseRouterEstimateResult,
   parseRouterSelectResult,
@@ -24,8 +22,6 @@ import {
 import type {
   AgentBreaker,
   AgentCardMatchResult,
-  BudgetCheckResult,
-  BudgetConfig,
   CliStatus,
   ReflectionEntry,
   RouteConfig,
@@ -96,17 +92,6 @@ export default function Governor() {
     void loadRouteHealth();
   }, [loadRouteHealth]);
 
-  const [budget, setBudget] = useState<BudgetConfig>({ maxTurns: 40, maxMinutes: 30, maxCostUsd: 5 });
-  const [budgetMessage, setBudgetMessage] = useState('');
-  const [budgetError, setBudgetError] = useState('');
-  const [savingBudget, setSavingBudget] = useState(false);
-
-  const [usedTurns, setUsedTurns] = useState('12');
-  const [usedMinutes, setUsedMinutes] = useState('8');
-  const [usedCost, setUsedCost] = useState('1.2');
-  const [budgetCheck, setBudgetCheck] = useState<BudgetCheckResult | null>(null);
-  const [checkingBudget, setCheckingBudget] = useState(false);
-
   const [reflections, setReflections] = useState<ReflectionEntry[]>([]);
   const [reflectionsTotal, setReflectionsTotal] = useState(0);
   const [reflectionsLoading, setReflectionsLoading] = useState(false);
@@ -122,7 +107,7 @@ export default function Governor() {
   const [addingReflection, setAddingReflection] = useState(false);
   const [reflectionNotice, setReflectionNotice] = useState('');
   const [refreshing, setRefreshing] = useState(false);
-  const [loopHistory, setLoopHistory] = useState<(RetryStepResult & { reportedCostUsd: number; repoCwd: string | null })[]>([]);
+  const [loopHistory, setLoopHistory] = useState<(RetryStepResult & { repoCwd: string | null })[]>([]);
   // shortcut: IPC cannot cancel an active step; invalidate its result when backend cancellation is available.
   const loopGeneration = useRef(0);
   const [loopRunning, setLoopRunning] = useState(false);
@@ -180,19 +165,11 @@ export default function Governor() {
 
   const breakersGate = useRef(createRequestGate());
   const clisGate = useRef(createRequestGate());
-  const budgetGate = useRef(createRequestGate());
-  const budgetCheckGate = useRef(createRequestGate());
   const reflectionsGate = useRef(createRequestGate());
   const routerGate = useRef(createRequestGate());
   const routinesGate = useRef(createRequestGate());
   const schedulePreviewGate = useRef(createRequestGate());
   const schedulePreviewTimer = useRef<number | null>(null);
-
-  function clearBudgetCheck() {
-    budgetCheckGate.current.invalidate();
-    setBudgetCheck(null);
-    setCheckingBudget(false);
-  }
 
   const loadBreakers = useCallback(async () => {
     if (!available) return;
@@ -225,20 +202,6 @@ export default function Governor() {
       setCliError(String(reason));
     } finally {
       if (clisGate.current.isCurrent(token)) setCliLoading(false);
-    }
-  }, [available]);
-
-  const loadBudget = useCallback(async () => {
-    if (!available) return;
-    const token = budgetGate.current.next();
-    setBudgetError('');
-    try {
-      const res = await invoke<unknown>('harness_budget_read');
-      if (!budgetGate.current.isCurrent(token)) return;
-      setBudget(parseBudgetConfig(res));
-    } catch (reason) {
-      if (!budgetGate.current.isCurrent(token)) return;
-      setBudgetError(String(reason));
     }
   }, [available]);
 
@@ -310,15 +273,12 @@ export default function Governor() {
     if (!available) return;
     void loadBreakers();
     void loadClis();
-    void loadBudget();
     void loadRouterConfig();
     void loadReflections('', '');
     void loadRoutines();
     return () => {
       breakersGate.current.invalidate();
       clisGate.current.invalidate();
-      budgetGate.current.invalidate();
-      budgetCheckGate.current.invalidate();
       reflectionsGate.current.invalidate();
       routerGate.current.invalidate();
       routinesGate.current.invalidate();
@@ -328,7 +288,7 @@ export default function Governor() {
         schedulePreviewTimer.current = null;
       }
     };
-  }, [available, loadBreakers, loadClis, loadBudget, loadRouterConfig, loadReflections, loadRoutines]);
+  }, [available, loadBreakers, loadClis, loadRouterConfig, loadReflections, loadRoutines]);
 
   const loadVaultNames = useCallback(async () => {
     const token = vaultGate.current.next();
@@ -354,12 +314,10 @@ export default function Governor() {
   async function refreshAll() {
     if (!available || refreshing) return;
     setRefreshing(true);
-    setBudgetMessage('');
     try {
       await Promise.all([
         loadBreakers(),
         loadClis(),
-        loadBudget(),
         loadRouterConfig(),
         loadReflections(searchQuery, searchDomain),
         loadRoutines(),
@@ -380,64 +338,6 @@ export default function Governor() {
       setBreakersError(`Could not reset ${id}: ${String(reason)}`);
     } finally {
       setResettingAgent(null);
-    }
-  }
-
-  async function saveBudget(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!available || savingBudget) return;
-    setSavingBudget(true);
-    setBudgetMessage('');
-    setBudgetError('');
-    try {
-      const payload = {
-        maxTurns: Number(budget.maxTurns),
-        maxMinutes: Number(budget.maxMinutes),
-        maxCostUsd: Number(budget.maxCostUsd),
-      };
-      if (!Number.isFinite(payload.maxTurns) || payload.maxTurns <= 0) {
-        throw new Error('Max turns must be a positive number.');
-      }
-      if (!Number.isFinite(payload.maxMinutes) || payload.maxMinutes <= 0) {
-        throw new Error('Max minutes must be a positive number.');
-      }
-      if (!Number.isFinite(payload.maxCostUsd) || payload.maxCostUsd <= 0) {
-        throw new Error('Max cost USD must be a positive number.');
-      }
-      budgetGate.current.invalidate();
-      clearBudgetCheck();
-      await invoke('harness_budget_write', { payload });
-      budgetGate.current.invalidate();
-      clearBudgetCheck();
-      setBudget(payload);
-      setBudgetMessage('Budget limits saved.');
-    } catch (reason) {
-      setBudgetError(String(reason));
-    } finally {
-      setSavingBudget(false);
-    }
-  }
-
-  async function runBudgetCheck(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!available || checkingBudget) return;
-    const token = budgetCheckGate.current.next();
-    setCheckingBudget(true);
-    setBudgetError('');
-    try {
-      const res = await invoke<unknown>('harness_budget_check', {
-        usedTurns: Math.max(0, Math.trunc(Number(usedTurns) || 0)),
-        usedMinutes: Math.max(0, Number(usedMinutes) || 0),
-        usedCostUsd: Math.max(0, Number(usedCost) || 0),
-      });
-      if (!budgetCheckGate.current.isCurrent(token)) return;
-      if (!isBudgetCheckResult(res)) throw new Error('Malformed budget check response.');
-      setBudgetCheck(res);
-    } catch (reason) {
-      if (!budgetCheckGate.current.isCurrent(token)) return;
-      setBudgetError(String(reason));
-    } finally {
-      if (budgetCheckGate.current.isCurrent(token)) setCheckingBudget(false);
     }
   }
 
@@ -585,10 +485,6 @@ export default function Governor() {
     }
   }
 
-  const turnsPct = budget.maxTurns > 0
-    ? Math.min(100, Math.round(((Number(usedTurns) || 0) / budget.maxTurns) * 100))
-    : 0;
-
   const routeTiers: { id: RouteTier; label: string }[] = [
     { id: 'fast', label: 'Fast' },
     { id: 'balanced', label: 'Balanced' },
@@ -602,7 +498,6 @@ export default function Governor() {
     setLoopMessage('');
     const prev = loopHistory[loopHistory.length - 1];
     const generation = ++loopGeneration.current;
-    const reportedCostUsd = Math.max(0, Number(usedCost) || 0);
     const repoCwd = loopRepoCwd.trim() || null;
     try {
       const raw = await invoke<unknown>('runner_retry_step', {
@@ -613,14 +508,14 @@ export default function Governor() {
         repoCwd,
         attempt: prev ? prev.attempt : 0,
         maxAttempts: 3,
-        usedTurns: Math.max(0, Math.trunc(Number(usedTurns) || 0)),
-        usedMinutes: Math.max(0, Number(usedMinutes) || 0),
-        usedCostUsd: Math.max(0, Number(usedCost) || 0),
+        usedTurns: 0,
+        usedMinutes: 0,
+        usedCostUsd: 0,
         lastError: prev?.handoffPacket.summary ?? null,
       });
       if (generation !== loopGeneration.current) return;
       const step = parseRetryStepResult(raw);
-      setLoopHistory(cur => [...cur, { ...step, reportedCostUsd, repoCwd }].slice(-LOOP_HISTORY_CAP));
+      setLoopHistory(cur => [...cur, { ...step, repoCwd }].slice(-LOOP_HISTORY_CAP));
       setLoopMessage(`Attempt ${step.attempt}/${step.maxAttempts}: ${step.status} — ${step.reason}`);
     } catch (reason) {
       if (generation === loopGeneration.current) setLoopError(String(reason));
@@ -760,7 +655,7 @@ export default function Governor() {
       <div>
         <span className="ops-eyebrow">Operations · Governance</span>
         <h1>Governor &amp; CLI readiness</h1>
-        <p>Circuit breakers, budget preflight limits, Smart Model Router, Harness² agent cards, retry planner, and local CLI availability.</p>
+        <p>Circuit breakers, model routing, agent cards, retry planning, and local CLI availability.</p>
       </div>
       <button type="button" className="ops-btn" disabled={!available || refreshing} onClick={() => void refreshAll()}>
         <Icon name="activity" size={15} />
@@ -769,10 +664,9 @@ export default function Governor() {
     </header>
 
     {!available ? <OpsPreviewGrid
-      message="Open the Tauri desktop app to inspect live harness breakers, budget limits, router config, and local CLIs."
+      message="Open the Tauri desktop app to inspect live harness breakers, routing, and local CLIs."
       capabilities={[
         { icon: 'shield', title: 'Agent circuit breakers', description: 'Track open, half-open, and closed breakers per agent with failure counts and resets.', command: 'harness_breaker_status' },
-        { icon: 'activity', title: 'Budget preflight limits', description: 'Enforce max turns, max minutes, and spend ceilings before launching runs.', command: 'harness_budget_read' },
         { icon: 'branch', title: 'Smart Model Router', description: 'Configure task-tier routing rules backed by Vault-stored provider key names.', command: 'router_health_stats' },
         { icon: 'layers', title: 'Harness² agent cards', description: 'Review per-agent roles, guardrails, and runtime retry policies.', command: 'harness_agents' },
         { icon: 'calendar', title: 'Scheduled routines', description: 'Manage cron schedules and preview upcoming trigger times locally.', command: 'scheduler_list' },
@@ -828,81 +722,6 @@ export default function Governor() {
               </span>
             </div>
           </article>)}</div>}
-      </section>
-
-      <section className="kova-ops-panel" aria-labelledby="gov-budget-heading">
-        <div className="kova-ops-head">
-          <h2 id="gov-budget-heading">Budget guardrails &amp; preflight check</h2>
-          <span className="kova-ops-meta">Limits apply per harness run</span>
-        </div>
-        {budgetError && <div className="ops-alert" role="alert"><span>{budgetError}</span></div>}
-        {budgetMessage && <p className="ops-success" role="status">{budgetMessage}</p>}
-        <div className="ops-budget-grid">
-          <div className="ops-subpanel">
-            <h3>Budget limits</h3>
-            <form className="kova-ops-form" onSubmit={saveBudget}>
-              <div className="kova-ops-fields">
-                <div className="kova-ops-field">
-                  <label htmlFor="budget-turns">Max turns</label>
-                  <input id="budget-turns" type="number" min={1} value={budget.maxTurns} disabled={savingBudget}
-                    onChange={e => { setBudget(b => ({ ...b, maxTurns: Number(e.target.value) })); setBudgetMessage(''); clearBudgetCheck(); }} />
-                </div>
-                <div className="kova-ops-field">
-                  <label htmlFor="budget-minutes">Max minutes</label>
-                  <input id="budget-minutes" type="number" min={1} step="0.5" value={budget.maxMinutes} disabled={savingBudget}
-                    onChange={e => { setBudget(b => ({ ...b, maxMinutes: Number(e.target.value) })); setBudgetMessage(''); clearBudgetCheck(); }} />
-                </div>
-                <div className="kova-ops-field">
-                  <label htmlFor="budget-cost">Max cost (USD)</label>
-                  <input id="budget-cost" type="number" min={0.1} step="0.1" value={budget.maxCostUsd} disabled={savingBudget}
-                    onChange={e => { setBudget(b => ({ ...b, maxCostUsd: Number(e.target.value) })); setBudgetMessage(''); clearBudgetCheck(); }} />
-                </div>
-              </div>
-              <div className="kova-ops-row">
-                <button type="submit" className="kova-ops-primary" disabled={savingBudget}>
-                  <Icon name="shield" size={14} />
-                  {savingBudget ? 'Saving…' : 'Save limits'}
-                </button>
-                <span className="ops-hint">Fields lock while limits are saving.</span>
-              </div>
-            </form>
-          </div>
-
-          <div className="ops-subpanel">
-            <h3>Preflight check</h3>
-            <form className="kova-ops-form" onSubmit={runBudgetCheck}>
-              <div className="kova-ops-fields">
-                <div className="kova-ops-field">
-                  <label htmlFor="check-turns">Simulated turns used</label>
-                  <input id="check-turns" type="number" min={0} value={usedTurns}
-                    onChange={e => { setUsedTurns(e.target.value); clearBudgetCheck(); }} />
-                </div>
-                <div className="kova-ops-field">
-                  <label htmlFor="check-minutes">Simulated minutes used</label>
-                  <input id="check-minutes" type="number" min={0} step="0.5" value={usedMinutes}
-                    onChange={e => { setUsedMinutes(e.target.value); clearBudgetCheck(); }} />
-                </div>
-                <div className="kova-ops-field">
-                  <label htmlFor="check-cost">Simulated cost (USD)</label>
-                  <input id="check-cost" type="number" min={0} step="0.1" value={usedCost}
-                    onChange={e => { setUsedCost(e.target.value); clearBudgetCheck(); }} />
-                </div>
-              </div>
-              <div className="kova-ops-meter" role="progressbar" aria-label="Turn usage" aria-valuenow={turnsPct} aria-valuemin={0} aria-valuemax={100}>
-                <span style={{ width: `${turnsPct}%` }} />
-              </div>
-              <div className="kova-ops-row">
-                <button type="submit" className="ops-btn" disabled={checkingBudget}>
-                  {checkingBudget ? 'Checking…' : 'Check preflight'}
-                </button>
-                {budgetCheck && <>
-                  <span className="kova-ops-badge" data-state={budgetCheck.status}>{budgetCheck.status}</span>
-                  <span className="kova-ops-meta">{budgetCheck.reason}</span>
-                </>}
-              </div>
-            </form>
-          </div>
-        </div>
       </section>
 
       {/* ---------- Smart Model Router: config ---------- */}
@@ -1249,7 +1068,7 @@ export default function Governor() {
                 </div>
                 <p>{step.reason}</p>
                 <p className="kova-ops-meta">
-                  Checkpoint: {step.checkpoint?.id ?? 'None'} · Reported cumulative cost: ${step.reportedCostUsd.toFixed(2)}
+                  Checkpoint: {step.checkpoint?.id ?? 'None'}
                 </p>
                 <details>
                   <summary>Retry handoff packet</summary>

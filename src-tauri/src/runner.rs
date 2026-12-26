@@ -871,6 +871,7 @@ mod tests {
         {
             let conn = store.0.lock().unwrap();
             let state = retry_state(&conn, "task", 3, 2.0, 1.5).unwrap();
+            assert!(!state.done);
             assert!(reserve_retry(&conn, "task", 1, 1000, &state).unwrap());
             assert!(!reserve_retry(&conn, "task", 2, 1001, &state).unwrap());
             assert_eq!(finish_retry(&conn, "task", 1, false, 2000).unwrap(), 1000);

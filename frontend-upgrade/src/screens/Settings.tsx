@@ -3,7 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { EmptyState, LoadingSkeleton } from '../UiStates';
 import { Icon } from './work-icons';
 import WorkspaceBundle from './WorkspaceBundle';
-import { ModelRouterPanel, BudgetsPanel } from './settings/SettingsModelsPanels';
+import { ModelRouterPanel } from './settings/SettingsModelsPanels';
 import { TrustedReposPanel, CliRuntimePanel, SchedulesPanel } from './settings/SettingsHarnessPanels';
 import { EngineSessionsMemoryPanel } from './settings/SettingsEnginePanel';
 import { LocalServersPanel, IntegrationsPanel, ExtensionsSettingsPanel } from './settings/SettingsServicesPanels';
@@ -474,9 +474,6 @@ export default function Settings({
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const [workspaceError, setWorkspaceError] = useState('');
   const [confirmReset, setConfirmReset] = useState<ResettableSectionId | 'all' | null>(null);
-  const [maxTurnsInput, setMaxTurnsInput] = useState(() => String(saved.harness.maxTurns));
-  const [maxMinutesInput, setMaxMinutesInput] = useState(() => String(saved.harness.maxMinutes));
-  const [maxCostInput, setMaxCostInput] = useState(() => String(saved.harness.maxCostUsd));
 
   const initialBotRef = useRef(botEnabled);
   const initialSidebarRef = useRef(sidebarHidden);
@@ -487,9 +484,6 @@ export default function Settings({
   const navBtnRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
 
   const syncNumericInputs = useCallback((next: AppSettings) => {
-    setMaxTurnsInput(String(next.harness.maxTurns));
-    setMaxMinutesInput(String(next.harness.maxMinutes));
-    setMaxCostInput(String(next.harness.maxCostUsd));
   }, []);
 
   const refreshMeta = useCallback(() => {
@@ -1285,123 +1279,11 @@ export default function Settings({
               )}
 
               {activeSection === 'models' && <ModelRouterPanel onNavigate={onNavigate} />}
-              {activeSection === 'budgets' && <BudgetsPanel onNavigate={onNavigate} />}
 
               {activeSection === 'harness' && (
                 <>
-                <section className="sp-sheet" aria-label="Safety limits">
+                <section className="sp-sheet" aria-label="Harness options">
                   <ul className="sp-rows">
-                    <li className="sp-row">
-                      <div className="sp-row-label">
-                        <label className="sp-row-title" htmlFor="sp-max-turns">Max turns per run</label>
-                        <p className="sp-row-desc">Stops runaway agent loops after this many turns (1 to 200)</p>
-                        <span className="sp-provenance">{provenanceLabel}</span>
-                      </div>
-                      <div className="sp-row-control">
-                        <div className="sp-control-inline">
-                          <input
-                            id="sp-max-turns"
-                            className="sp-input sp-input--num"
-                            type="number"
-                            min={1}
-                            max={200}
-                            step={1}
-                            value={maxTurnsInput}
-                            disabled={saving}
-                            aria-invalid={Boolean(errors['harness.maxTurns'])}
-                            aria-describedby={errors['harness.maxTurns'] ? 'sp-err-max-turns' : undefined}
-                            onChange={(event) => {
-                              const raw = event.target.value;
-                              setMaxTurnsInput(raw);
-                              const parsed = raw.trim() === '' ? NaN : Number(raw);
-                              updateDraft((prev) => ({
-                                ...prev,
-                                harness: { ...prev.harness, maxTurns: parsed },
-                              }));
-                            }}
-                          />
-                          <span className="sp-unit">turns</span>
-                        </div>
-                        {errors['harness.maxTurns'] && (
-                          <p id="sp-err-max-turns" className="sp-field-error" role="alert">{errors['harness.maxTurns']}</p>
-                        )}
-                      </div>
-                    </li>
-
-                    <li className="sp-row">
-                      <div className="sp-row-label">
-                        <label className="sp-row-title" htmlFor="sp-max-minutes">Max duration per run</label>
-                        <p className="sp-row-desc">Hard wall-clock ceiling for autonomous runs (1 to 480)</p>
-                        <span className="sp-provenance">{provenanceLabel}</span>
-                      </div>
-                      <div className="sp-row-control">
-                        <div className="sp-control-inline">
-                          <input
-                            id="sp-max-minutes"
-                            className="sp-input sp-input--num"
-                            type="number"
-                            min={1}
-                            max={480}
-                            step={1}
-                            value={maxMinutesInput}
-                            disabled={saving}
-                            aria-invalid={Boolean(errors['harness.maxMinutes'])}
-                            aria-describedby={errors['harness.maxMinutes'] ? 'sp-err-max-minutes' : undefined}
-                            onChange={(event) => {
-                              const raw = event.target.value;
-                              setMaxMinutesInput(raw);
-                              const parsed = raw.trim() === '' ? NaN : Number(raw);
-                              updateDraft((prev) => ({
-                                ...prev,
-                                harness: { ...prev.harness, maxMinutes: parsed },
-                              }));
-                            }}
-                          />
-                          <span className="sp-unit">min</span>
-                        </div>
-                        {errors['harness.maxMinutes'] && (
-                          <p id="sp-err-max-minutes" className="sp-field-error" role="alert">{errors['harness.maxMinutes']}</p>
-                        )}
-                      </div>
-                    </li>
-
-                    <li className="sp-row">
-                      <div className="sp-row-label">
-                        <label className="sp-row-title" htmlFor="sp-max-cost">Max cost per run</label>
-                        <p className="sp-row-desc">Budget stop threshold in USD before asking to continue (0 to 1000)</p>
-                        <span className="sp-provenance">{provenanceLabel}</span>
-                      </div>
-                      <div className="sp-row-control">
-                        <div className="sp-control-inline">
-                          <input
-                            id="sp-max-cost"
-                            className="sp-input sp-input--num"
-                            type="number"
-                            min={0}
-                            max={1000}
-                            step={0.5}
-                            value={maxCostInput}
-                            disabled={saving}
-                            aria-invalid={Boolean(errors['harness.maxCostUsd'])}
-                            aria-describedby={errors['harness.maxCostUsd'] ? 'sp-err-max-cost' : undefined}
-                            onChange={(event) => {
-                              const raw = event.target.value;
-                              setMaxCostInput(raw);
-                              const parsed = raw.trim() === '' ? NaN : Number(raw);
-                              updateDraft((prev) => ({
-                                ...prev,
-                                harness: { ...prev.harness, maxCostUsd: parsed },
-                              }));
-                            }}
-                          />
-                          <span className="sp-unit">USD</span>
-                        </div>
-                        {errors['harness.maxCostUsd'] && (
-                          <p id="sp-err-max-cost" className="sp-field-error" role="alert">{errors['harness.maxCostUsd']}</p>
-                        )}
-                      </div>
-                    </li>
-
                     <li className="sp-row">
                       <div className="sp-row-label">
                         <label className="sp-row-title" htmlFor="sp-auto-verify">Auto-verify after edits</label>
