@@ -8210,7 +8210,6 @@ mod tests {
         ));
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[test]
     fn find_discards_trailing_stderr_null_redirect_without_shell() {
         // Trailing literal `2>/dev/null;` is dropped instead of being passed
@@ -8239,24 +8238,27 @@ mod tests {
         discard_trailing_stderr_null_redirect("find", &mut args4);
         assert_eq!(args4.len(), 2);
 
-        // Structured find with a spaced path and trailing redirect succeeds
-        // end-to-end through the tool dispatcher (no shell involved).
-        let repo = temp_repo("find-redirect");
-        fs::create_dir_all(repo.join("my spaced dir")).unwrap();
-        fs::write(repo.join("my spaced dir/needle.txt"), b"x").unwrap();
-        let out = execute_tool(
-            &repo,
-            "company",
-            None,
-            &ToolCall {
-                id: "f1".into(),
-                name: "run_command".into(),
-                args: json!({ "bin": "find", "args": [".", "-name", "needle.txt", "2>/dev/null;"] }),
-            },
-        );
-        assert!(out.ok, "output: {}", out.output);
-        assert!(out.output.contains("needle.txt"), "output: {}", out.output);
-        let _ = fs::remove_dir_all(&repo);
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Structured find with a spaced path and trailing redirect succeeds
+            // end-to-end through the tool dispatcher (no shell involved).
+            let repo = temp_repo("find-redirect");
+            fs::create_dir_all(repo.join("my spaced dir")).unwrap();
+            fs::write(repo.join("my spaced dir/needle.txt"), b"x").unwrap();
+            let out = execute_tool(
+                &repo,
+                "company",
+                None,
+                &ToolCall {
+                    id: "f1".into(),
+                    name: "run_command".into(),
+                    args: json!({ "bin": "find", "args": [".", "-name", "needle.txt", "2>/dev/null;"] }),
+                },
+            );
+            assert!(out.ok, "output: {}", out.output);
+            assert!(out.output.contains("needle.txt"), "output: {}", out.output);
+            let _ = fs::remove_dir_all(&repo);
+        }
     }
 
     #[test]
