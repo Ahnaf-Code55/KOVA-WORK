@@ -5318,6 +5318,9 @@ where
     let mut limit_reason = "KOVA paused after reaching its run limit.".to_string();
     let mut consecutive_search_fails: usize = 0;
     let mut identical_call_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut no_progress_streak: usize = 0;
+    let mut last_turn_sig: Option<String> = None;
+    let mut halt_no_progress = false;
     let mut last_read_results: HashMap<(String, String), (String, usize)> = HashMap::new();
     let mut consecutive_tool_fails: HashMap<String, usize> = HashMap::new();
     let mut file_hash_history: HashMap<String, Vec<String>> = HashMap::new();
@@ -5345,6 +5348,10 @@ where
     }
 
     for turn in 1..=limit {
+        if halt_no_progress {
+            limit_reason = "KOVA paused: model stopped making progress (repeated identical tool calls).".to_string();
+            break;
+        }
         if cancelled.load(Ordering::Relaxed) {
             if let Some(st) = store {
                 if let Ok(conn) = st.0.lock() {
@@ -5822,6 +5829,31 @@ where
                     "content": if resp.text.is_empty() { Value::Null } else { Value::String(resp.text.clone()) },
                     "tool_calls": tc_json
                 }));
+                // No-progress detection snapshot (taken before turn_outcomes is moved).
+                {
+                    let mut sig_parts: Vec<String> = resp
+                        .tool_calls
+                        .iter()
+                        .map(|tc| format!("{}:{}", tc.name, tc.args))
+                        .collect();
+                    sig_parts.sort();
+                    let outcome_sig: String = turn_outcomes
+                        .iter()
+                        .map(|o| format!("{}:{}", o.name, o.output))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    let sig = format!("{}||{}||{}", sig_parts.join("|"), outcome_sig, final_text.len());
+                    if last_turn_sig.as_deref() == Some(sig.as_str()) {
+                        no_progress_streak += 1;
+                    } else {
+                        no_progress_streak = 0;
+                    }
+                    last_turn_sig = Some(sig);
+                    if no_progress_streak >= 2 {
+                        halt_no_progress = true;
+                    }
+                }
+
                 for outcome in turn_outcomes {
                     messages.push(json!({
                         "role": "tool",
