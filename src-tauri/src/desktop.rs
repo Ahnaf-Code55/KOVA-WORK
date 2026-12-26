@@ -8,8 +8,9 @@ pub struct DesktopToolStatus {
     pub installed: bool,
     pub path: Option<String>,
     /// True only when the tool is installed AND its read-only diagnostic
-    /// reported a clean/healthy result. A successful process exit code alone
-    /// is NOT sufficient (DeskDive can exit 0 with status "issues"), and an
+    /// reported a recognized healthy status ("ok"/"healthy"/"ready"/"pass")
+    /// with no failed checks. A successful process exit code alone is NOT
+    /// sufficient (DeskDive can exit 0 with status "issues"), and an
     /// empty/unparseable payload is never considered healthy.
     pub doctor_ok: bool,
     /// Raw status string reported by the diagnostic (e.g. "ok", "issues"),
@@ -18,11 +19,12 @@ pub struct DesktopToolStatus {
     /// Failed diagnostic checks / actionable guidance surfaced to the UI.
     pub doctor_issues: Vec<String>,
     pub doctor_summary: Option<String>,
-    /// Whether the diagnostic reports DeskDive's MCP tools as available.
-    /// Defaults to false when the payload is empty/unparseable or explicitly
-    /// reports no tools.
+    /// Whether DeskDive MCP tools are actually discovered/enabled in the
+    /// active KOVA run (via `extensions::discover_enabled_mcp_tools`), not
+    /// merely self-reported by the doctor.
     pub mcp_available: bool,
-    /// True only when installed + healthy + MCP tools available.
+    /// True only when installed + healthy diagnostic + MCP tools actually
+    /// available in the active run.
     pub usable: bool,
     pub install_hint: String,
 }
@@ -59,29 +61,24 @@ fn install_hint_for(id: &str) -> String {
 
 /// Parse a DeskDive `doctor --json` payload into (status, failed-check
 /// messages). Accepts either an object with `status`/`checks`/`issues` or a
-/// bare array of checks. Unknown shapes yield no issues and `None` status.
-fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>, bool) {
+/// bare array of checks. Unknown/empty/unparseable shapes yield no status
+/// and a single issue so they can never be marked healthy.
+fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        // Empty payload can never be considered healthy/usable.
-        return (None, vec!["empty doctor output".to_string()], false);
+        return (None, vec!["empty doctor output".to_string()]);
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return (None, vec!["invalid doctor output".to_string()], false);
+        return (None, vec!["invalid doctor output".to_string()]);
     };
     let mut status = None;
     let mut issues = Vec::new();
-    // MCP tool availability: default true when the diagnostic is healthy and
-    // reports no tool information (older DeskDive builds). Explicit empty tool
-    // lists or an explicit false flag mark tools unavailable.
-    let mut mcp_available = true;
 
     let obj = val.as_object();
     if let Some(o) = obj {
         if let Some(s) = o.get("status").and_then(|v| v.as_str()) {
             status = Some(s.to_string());
         }
-        // Collect failed checks from common field names.
         for key in ["checks", "diagnostics", "results"] {
             if let Some(arr) = o.get(key).and_then(|v| v.as_array()) {
                 for item in arr {
@@ -104,7 +101,6 @@ fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>, bool) {
                 }
             }
         }
-        // Top-level failed-issue lists.
         for key in ["issues", "errors", "failed"] {
             if let Some(arr) = o.get(key).and_then(|v| v.as_array()) {
                 for item in arr {
@@ -116,32 +112,12 @@ fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>, bool) {
                 }
             }
         }
-
-        // MCP tool availability (best-effort, schema-tolerant).
-        for key in ["tools", "mcp_tools", "capabilities", "mcp"] {
-            if let Some(v) = o.get(key) {
-                if let Some(b) = v.as_bool() {
-                    if !b {
-                        mcp_available = false;
-                    }
-                } else if let Some(arr) = v.as_array() {
-                    mcp_available = !arr.is_empty();
-                }
-            }
-        }
-        for key in ["tools_available", "mcp_available", "toolsEnabled", "mcpEnabled"] {
-            if let Some(b) = o.get(key).and_then(|v| v.as_bool()) {
-                if !b {
-                    mcp_available = false;
-                }
-            }
-        }
         if let Some(msg) = o.get("message").and_then(|v| v.as_str()) {
-            if status.as_deref() != Some("ok") && status.as_deref() != Some("healthy") {
-                // Only surface a top-level message when the status is not clean.
-                if !issues.iter().any(|i| i == msg) {
-                    issues.push(msg.to_string());
-                }
+            if status.as_deref() != Some("ok")
+                && status.as_deref() != Some("healthy")
+                && !issues.iter().any(|i| i == msg)
+            {
+                issues.push(msg.to_string());
             }
         }
     } else if let Some(arr) = val.as_array() {
@@ -163,29 +139,25 @@ fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>, bool) {
         }
     }
 
-    // Deduplicate while preserving order.
     let mut seen = std::collections::HashSet::new();
     issues.retain(|i| seen.insert(i.clone()));
 
-    (status, issues, mcp_available)
+    (status, issues)
 }
 
-/// Determines whether a DeskDive diagnostic is healthy. Exit 0 alone is not
-/// enough: the JSON status must be "ok"/"healthy"/"ready" (or absent with no
-/// failed checks) and there must be no failed checks.
-fn deskdive_healthy(exit_ok: bool, status: Option<&str>, issues: &[String], mcp_available: bool) -> bool {
+/// Determines whether a DeskDive diagnostic is healthy. A recognized healthy
+/// status is REQUIRED (no implicit pass on missing status), and there must be
+/// no failed checks.
+fn deskdive_healthy(exit_ok: bool, status: Option<&str>, issues: &[String]) -> bool {
     if !exit_ok {
         return false;
     }
     if !issues.is_empty() {
         return false;
     }
-    if !mcp_available {
-        return false;
-    }
     match status {
-        None => true,
         Some(s) => matches!(s.to_ascii_lowercase().as_str(), "ok" | "healthy" | "ready" | "pass" | "passed"),
+        None => false,
     }
 }
 
@@ -204,7 +176,6 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
     let mut doctor_status = None;
     let mut doctor_issues = Vec::new();
     let mut doctor_summary = None;
-    let mut mcp_available = false;
 
     if id == "deskdive" {
         if let Some(ref exe) = found {
@@ -214,11 +185,10 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
                     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     let fallback = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     let text = if !raw.is_empty() { raw } else { fallback };
-                    let (status, issues, mcp) = parse_deskdive_doctor(&text);
+                    let (status, issues) = parse_deskdive_doctor(&text);
                     doctor_status = status;
                     doctor_issues = issues;
-                    doctor_ok = deskdive_healthy(exit_ok, doctor_status.as_deref(), &doctor_issues, mcp);
-                    mcp_available = mcp;
+                    doctor_ok = deskdive_healthy(exit_ok, doctor_status.as_deref(), &doctor_issues);
                     doctor_summary = Some(text.chars().take(400).collect());
                 }
                 Err(e) => {
@@ -230,8 +200,21 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
     } else {
         // freefall has no structured doctor; treat presence as usable.
         doctor_ok = found.is_some();
-        mcp_available = found.is_some();
     }
+
+    // MCP tool availability is determined from the ACTIVE KOVA run's enabled
+    // MCP discovery, not from the doctor's self-report.
+    let mcp_available = if id == "deskdive" && found.is_some() {
+        crate::extensions::discover_enabled_mcp_tools(1000)
+            .iter()
+            .any(|t| {
+                let sid = t.server_id.to_ascii_lowercase();
+                let fnn = t.fn_name.to_ascii_lowercase();
+                sid.contains("deskdive") || sid.contains("freefall") || fnn.contains("deskdive")
+            })
+    } else {
+        found.is_some()
+    };
 
     let usable = found.is_some() && (id != "deskdive" || (doctor_ok && mcp_available));
 
@@ -254,73 +237,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn healthy_doctor_requires_ok_status_and_no_issues() {
-        let (status, issues, mcp) = parse_deskdive_doctor(r#"{"status":"ok"}"#);
+    fn healthy_doctor_requires_recognized_status_and_no_issues() {
+        let (status, issues) = parse_deskdive_doctor(r#"{"status":"ok"}"#);
         assert_eq!(status.as_deref(), Some("ok"));
         assert!(issues.is_empty());
-        assert!(mcp);
-        assert!(deskdive_healthy(true, status.as_deref(), &issues, mcp));
+        assert!(deskdive_healthy(true, status.as_deref(), &issues));
 
         // Exit 0 but status "issues" with a failed check must NOT be ready.
-        let (status, issues, mcp) = parse_deskdive_doctor(
+        let (status, issues) = parse_deskdive_doctor(
             r#"{"status":"issues","checks":[{"name":"x11_frame","ok":false,"message":"black frame; try --session wayland"}]}"#,
         );
         assert_eq!(status.as_deref(), Some("issues"));
         assert_eq!(issues, vec!["black frame; try --session wayland".to_string()]);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
+        assert!(!deskdive_healthy(true, status.as_deref(), &issues));
+
+        // A payload without a recognized status (e.g. {}) is never healthy.
+        let (status, issues) = parse_deskdive_doctor(r#"{}"#);
+        assert!(status.is_none());
+        assert!(!deskdive_healthy(true, status.as_deref(), &issues));
 
         // Exit code nonzero fails regardless.
-        assert!(!deskdive_healthy(false, Some("ok"), &[], true));
+        assert!(!deskdive_healthy(false, Some("ok"), &[]));
     }
 
     #[test]
     fn top_level_issues_are_surfaced() {
-        let (status, issues, mcp) = parse_deskdive_doctor(
+        let (status, issues) = parse_deskdive_doctor(
             r#"{"status":"issues","issues":["X11 image check reported a black frame"]}"#,
         );
         assert_eq!(issues, vec!["X11 image check reported a black frame".to_string()]);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
+        assert!(!deskdive_healthy(true, status.as_deref(), &issues));
     }
 
     #[test]
     fn empty_or_invalid_doctor_output_is_not_ready() {
-        // Empty payload must never be Ready.
-        let (status, issues, mcp) = parse_deskdive_doctor("");
+        let (status, issues) = parse_deskdive_doctor("");
         assert!(status.is_none());
         assert!(!issues.is_empty());
-        assert!(!mcp);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
+        assert!(!deskdive_healthy(true, status.as_deref(), &issues));
 
-        // Unparseable payload must never be Ready, even on exit 0.
-        let (status, issues, mcp) = parse_deskdive_doctor("not json");
+        let (status, issues) = parse_deskdive_doctor("not json");
         assert!(status.is_none());
         assert!(!issues.is_empty());
-        assert!(!mcp);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
+        assert!(!deskdive_healthy(true, status.as_deref(), &issues));
     }
 
-    #[test]
-    fn unavailable_mcp_tools_make_diagnostic_unhealthy() {
-        // Explicit empty tool list -> not usable.
-        let (status, issues, mcp) = parse_deskdive_doctor(
-            r#"{"status":"ok","tools":[]}"#,
-        );
-        assert_eq!(status.as_deref(), Some("ok"));
-        assert!(!mcp);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
-
-        // Explicit false flag -> not usable.
-        let (status, issues, mcp) = parse_deskdive_doctor(
-            r#"{"status":"ok","tools_available":false}"#,
-        );
-        assert!(!mcp);
-        assert!(!deskdive_healthy(true, status.as_deref(), &issues, mcp));
-
-        // Non-empty tool list -> usable.
-        let (status, issues, mcp) = parse_deskdive_doctor(
-            r#"{"status":"ok","tools":["observe","click"]}"#,
-        );
-        assert!(mcp);
-        assert!(deskdive_healthy(true, status.as_deref(), &issues, mcp));
-    }
 }
