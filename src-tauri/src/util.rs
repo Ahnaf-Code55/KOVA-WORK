@@ -251,6 +251,15 @@ impl Drop for PrivateTempBody {
     }
 }
 
+/// Keep blocking filesystem and subprocess work off the desktop event loop.
+pub async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Background task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

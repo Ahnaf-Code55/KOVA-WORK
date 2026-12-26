@@ -60,7 +60,7 @@ type DesktopToolStatus = {
   doctorOk: boolean;
   doctorSummary?: string | null;
   doctorStatus: string;
-  failedChecks: string[];
+  doctorIssues: string[];
   installHint: string;
 };
 
@@ -1141,9 +1141,9 @@ export function IntegrationsPanel(_props: SettingsPanelProps) {
                             {status.doctorSummary && (
                               <span className="sp-mono">{status.doctorSummary}</span>
                             )}
-                            {status.doctorStatus === 'issues' && status.failedChecks.length > 0 && (
+                            {status.doctorIssues.length > 0 && (
                               <ul className="sp-failed-checks">
-                                {status.failedChecks.map((check) => <li key={check}>{check}</li>)}
+                                {status.doctorIssues.map((check) => <li key={check}>{check}</li>)}
                               </ul>
                             )}
                           </div>

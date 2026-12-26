@@ -506,7 +506,7 @@
 .sp-failed-checks {
   margin: 4px 0 0;
   padding-left: 16px;
-  color: var(--warning, #d1a24a);
+  color: var(--warning);
   font-size: 11px;
 }
 

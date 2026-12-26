@@ -40,17 +40,21 @@ def default_deskdive() -> str:
 
 
 def run_doctor(exe: str) -> dict:
-    proc = subprocess.run([exe, "doctor", "--json"], capture_output=True, text=True)
+    proc = subprocess.run([exe, "doctor", "--json"], capture_output=True, text=True, timeout=30)
     raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
         return {"ok": False, "error": "doctor did not emit JSON", "raw": raw[:400]}
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("checks", []), list) or any(
+        not isinstance(check, dict) for check in parsed.get("checks", [])
+    ):
+        return {"ok": False, "error": "unexpected doctor report"}
     return {"ok": True, "exitZero": proc.returncode == 0, "report": parsed}
 
 
 def evaluate(parsed: dict) -> dict:
-    """Mirror of the Rust evaluate_doctor_report logic: status ok AND no failed checks."""
+    """Checks the reported status and failed checks: status ok AND no failed checks."""
     checks = parsed.get("checks") or []
     failed = [c.get("name") for c in checks if not c.get("ok")]
     healthy = parsed.get("status") == "ok" and not failed
@@ -67,7 +71,11 @@ def main() -> int:
     ok = True
 
     # 1+2: live doctor runs and reports a parseable, healthy report.
-    live = run_doctor(args.deskdive)
+    try:
+        live = run_doctor(args.deskdive)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Could not run DeskDive doctor: {exc}", file=sys.stderr)
+        return 1
     out["checks"]["liveDoctor"] = {
         "runs": live["ok"],
         "exitZero": live.get("exitZero"),
@@ -89,7 +97,7 @@ def main() -> int:
     out["checks"]["liveDoctor"]["expectedCheckCount"] = EXPECTED_CHECKS
     out["checks"]["liveDoctor"]["healthy"] = eval_result["healthy"]
 
-    if not eval_result["healthy"]:
+    if not live["exitZero"] or not eval_result["healthy"]:
         ok = False
     if len(report.get("checks") or []) != EXPECTED_CHECKS:
         # Not fatal by itself, but flag it so a schema change is visible.
