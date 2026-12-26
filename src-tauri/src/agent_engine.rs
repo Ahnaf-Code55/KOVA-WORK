@@ -2725,6 +2725,13 @@ fn validate_allowed_command(bin: &str, args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a.contains('\0')) {
         return Err("Command argument contains NUL byte".into());
     }
+    #[cfg(target_os = "windows")]
+    if clean == "find" {
+        return Err(
+            "find (Unix file search) is not available on Windows; use rg/grep or a path glob instead"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -8199,6 +8206,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn find_discards_trailing_stderr_null_redirect_without_shell() {
         // Trailing literal `2>/dev/null;` is dropped instead of being passed
