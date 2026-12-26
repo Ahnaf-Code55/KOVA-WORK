@@ -503,6 +503,17 @@
   flex-wrap: wrap;
 }
 
+.sp-failed-checks {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  color: var(--warning, #d1a24a);
+  font-size: 11px;
+}
+
+.sp-failed-checks li + li {
+  margin-top: 2px;
+}
+
 .sp-input,
 .sp-select {
   width: 192px;
