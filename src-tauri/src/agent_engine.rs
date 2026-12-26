@@ -2712,6 +2712,59 @@ fn discard_trailing_stderr_null_redirect(bin: &str, args: &mut Vec<String>) {
     }
 }
 
+/// Quote-aware whitespace split for a command string packed into `bin`.
+/// Respects single/double quotes and backslash escapes so paths with spaces
+/// (e.g. `ls "/mnt/my drive/file"`) stay one argument instead of being split
+/// into literal-quote fragments.
+fn split_shell_command(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+        } else {
+            match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        has_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                other => {
+                    cur.push(other);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
 fn validate_allowed_command(bin: &str, args: &[String]) -> Result<(), String> {
     let clean = bin.trim();
     if !ALLOWED_EXEC_BINS.contains(&clean) {
@@ -3222,10 +3275,20 @@ pub(crate) fn execute_tool_with_runtime(
                 .unwrap_or_default();
             // If the model packed "ls -la" into `bin`/`command`/`cmd` with empty `args`, split it safely.
             if args.is_empty() && bin.contains(char::is_whitespace) {
-                let parts: Vec<String> = bin.split_whitespace().map(str::to_string).collect();
+                let parts = split_shell_command(&bin);
                 if let Some((first, rest)) = parts.split_first() {
                     bin = first.clone();
                     args = rest.to_vec();
+                }
+            }
+            // Strip matching surrounding quotes the model may have left in args.
+            for a in args.iter_mut() {
+                let t = a.trim();
+                if t.len() >= 2
+                    && ((t.starts_with('"') && t.ends_with('"'))
+                        || (t.starts_with('\'') && t.ends_with('\'')))
+                {
+                    *a = t[1..t.len() - 1].to_string();
                 }
             }
             // Avoid accidental duplicate leading binary name (e.g. bin="ls", args=["ls", "-la"]).
@@ -6749,6 +6812,19 @@ mod tests {
     use super::*;
     use crate::agent_store::{create_session, verify_session_chain};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn split_shell_command_keeps_quoted_paths_together() {
+        assert_eq!(
+            split_shell_command("ls \"/mnt/game-files/OQVIAN OFFICE/OQVIAN SPACE/Test\""),
+            vec!["ls", "/mnt/game-files/OQVIAN OFFICE/OQVIAN SPACE/Test"]
+        );
+        assert_eq!(
+            split_shell_command("ls '/tmp/a b/c'"),
+            vec!["ls", "/tmp/a b/c"]
+        );
+        assert_eq!(split_shell_command("echo hi"), vec!["echo", "hi"]);
+    }
 
     #[test]
     fn tool_turn_signature_tracks_text_and_results_without_call_ids() {
