@@ -42,7 +42,7 @@ type EngineHandle = { runId: string; sessionId: string };
 type EnginePoll = {
   runId: string;
   sessionId: string;
-  status: 'running' | 'awaiting_approval' | 'completed' | 'limited' | 'failed' | 'cancelled';
+  status: 'running' | 'awaiting_approval' | 'completed' | 'limited' | 'incomplete' | 'failed' | 'cancelled';
   turns: number;
   text: string;
   plan?: string;

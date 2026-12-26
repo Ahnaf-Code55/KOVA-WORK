@@ -19,10 +19,15 @@
 use crate::extensions::build_session_extensions_context;
 use crate::governor::{harness_budget_check, open_breaker_ids, record_breaker_internal};
 use crate::harness::{read_trusted_repos, resolve_trusted_repo_with_list, HarnessLock};
-use crate::providers::{default_providers, is_kilo_auto_free, is_opencode_inference, opencode_session_header, validate_opencode_model, lookup_provider_base_url, validate_base_url};
-use crate::router::{estimate_cost_usd, load_router_config_internal, record_route_outcome_internal, RouteEntry};
+use crate::providers::{
+    default_providers, is_kilo_auto_free, is_opencode_inference, lookup_provider_base_url,
+    opencode_session_header, validate_base_url, validate_opencode_model,
+};
+use crate::router::{
+    estimate_cost_usd, load_router_config_internal, record_route_outcome_internal, RouteEntry,
+};
 use crate::secrets::read_secret_internal;
-use crate::util::{PrivateTempBody, no_window};
+use crate::util::{no_window, PrivateTempBody};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -145,16 +150,35 @@ struct RunBuffer {
 }
 
 fn opencode_event(line: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(event) = serde_json::from_str::<Value>(line) else { return (None, None, None) };
-    let session = event.get("sessionID").and_then(Value::as_str)
-        .filter(|s| valid_opencode_session(s)).map(str::to_owned);
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return (None, None, None);
+    };
+    let session = event
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|s| valid_opencode_session(s))
+        .map(str::to_owned);
     let text = (event.get("type").and_then(Value::as_str) == Some("text"))
-        .then(|| event.pointer("/part/text").and_then(Value::as_str).map(str::to_owned)).flatten();
+        .then(|| {
+            event
+                .pointer("/part/text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
     let error = (event.get("type").and_then(Value::as_str) == Some("error")).then(|| {
-        let message: String = event.pointer("/error/message").and_then(Value::as_str)
-            .unwrap_or("OpenCode request failed").chars().take(400).collect();
+        let message: String = event
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("OpenCode request failed")
+            .chars()
+            .take(400)
+            .collect();
         match event.pointer("/error/retryAfterMs").and_then(Value::as_u64) {
-            Some(ms) if ms > 0 => format!("{message} Retry after about {} minutes.", ms.div_ceil(60_000)),
+            Some(ms) if ms > 0 => format!(
+                "{message} Retry after about {} minutes.",
+                ms.div_ceil(60_000)
+            ),
             _ => message,
         }
     });
@@ -162,7 +186,10 @@ fn opencode_event(line: &str) -> (Option<String>, Option<String>, Option<String>
 }
 
 fn valid_opencode_session(id: &str) -> bool {
-    id.starts_with("ses_") && id.len() <= 96 && id[4..].bytes().all(|b| b.is_ascii_alphanumeric()) && id.len() > 4
+    id.starts_with("ses_")
+        && id.len() <= 96
+        && id[4..].bytes().all(|b| b.is_ascii_alphanumeric())
+        && id.len() > 4
 }
 
 struct ActiveRun {
@@ -238,7 +265,9 @@ pub fn validate_cli_model(raw: &str) -> Result<String, String> {
     let mut bytes = model.bytes();
     let first = bytes.next().unwrap_or(0);
     if !first.is_ascii_alphanumeric()
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'+' | b'-'))
+        || !bytes.all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'+' | b'-')
+        })
     {
         return Err("Model ID may only start with a letter/digit and contain letters, digits, '.', '_', ':', '/', '+', '-'".into());
     }
@@ -315,7 +344,12 @@ pub fn build_cli_invocation_with_model(
 }
 
 fn max_tokens_for_effort(effort: Option<&str>) -> u64 {
-    match effort.unwrap_or("medium").trim().to_ascii_lowercase().as_str() {
+    match effort
+        .unwrap_or("medium")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "low" => 1024,
         "medium" => 2048,
         "high" => 4096,
@@ -327,7 +361,10 @@ fn max_tokens_for_effort(effort: Option<&str>) -> u64 {
 fn protocol_and_default_base(provider: &str) -> Result<(ApiProtocol, String), String> {
     let key = provider.trim().to_ascii_lowercase();
     if matches!(key.as_str(), "anthropic" | "anthropic-api" | "claude") {
-        return Ok((ApiProtocol::Anthropic, "https://api.anthropic.com/v1".into()));
+        return Ok((
+            ApiProtocol::Anthropic,
+            "https://api.anthropic.com/v1".into(),
+        ));
     }
     if matches!(key.as_str(), "gemini" | "gemini-api" | "google") {
         return Ok((
@@ -405,7 +442,8 @@ pub fn build_http_request(
 
     if is_opencode_inference(&base) {
         let mut nonce = [0u8; 16];
-        getrandom::getrandom(&mut nonce).map_err(|e| format!("Session ID generation failed: {e}"))?;
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| format!("Session ID generation failed: {e}"))?;
         if let Some(header) = opencode_session_header(&base, &format!("{nonce:?}")) {
             headers.push(header);
         }
@@ -427,7 +465,9 @@ pub fn build_http_request(
             )
         }
         ApiProtocol::Gemini => {
-            let key = secret.filter(|s| !s.is_empty()).ok_or("Missing Vault API key for Gemini route. Save it in Settings → Providers or Vault.")?;
+            let key = secret.filter(|s| !s.is_empty()).ok_or(
+                "Missing Vault API key for Gemini route. Save it in Settings → Providers or Vault.",
+            )?;
             if route
                 .model
                 .bytes()
@@ -438,7 +478,10 @@ pub fn build_http_request(
             // Key goes in header, NEVER in URL query string.
             headers.push(("x-goog-api-key".into(), key.to_string()));
             (
-                format!("{base}/models/{}:streamGenerateContent?alt=sse", route.model),
+                format!(
+                    "{base}/models/{}:streamGenerateContent?alt=sse",
+                    route.model
+                ),
                 json!({
                     "contents": [{ "role": "user", "parts": [{ "text": clean_prompt }] }],
                     "generationConfig": { "maxOutputTokens": max_tokens }
@@ -561,6 +604,8 @@ pub struct ParsedSseChunk {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub done: bool,
+    /// Provider emitted a completion signal (stop reason, finish reason, [DONE], message_stop).
+    pub terminal: bool,
     pub error: Option<String>,
 }
 
@@ -594,6 +639,7 @@ pub fn parse_sse_data_line(protocol: ApiProtocol, line: &str) -> ParsedSseChunk 
     if payload.is_empty() || payload == "[DONE]" {
         return ParsedSseChunk {
             done: payload == "[DONE]",
+            terminal: payload == "[DONE]",
             ..ParsedSseChunk::default()
         };
     }
@@ -622,6 +668,15 @@ pub fn parse_sse_data_line(protocol: ApiProtocol, line: &str) -> ParsedSseChunk 
                 }
             } else if val.get("type").and_then(Value::as_str) == Some("message_stop") {
                 out.done = true;
+                out.terminal = true;
+            } else if val.get("type").and_then(Value::as_str) == Some("message_delta")
+                && val
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                out.terminal = true;
             }
             if let Some(u) = val
                 .get("message")
@@ -633,15 +688,25 @@ pub fn parse_sse_data_line(protocol: ApiProtocol, line: &str) -> ParsedSseChunk 
             }
         }
         ApiProtocol::OpenAiCompat => {
-            if let Some(t) = val
+            if let Some(choice) = val
                 .get("choices")
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
             {
-                out.delta.push_str(t);
+                if let Some(t) = choice
+                    .get("delta")
+                    .and_then(|d| d.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    out.delta.push_str(t);
+                }
+                if choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    out.terminal = true;
+                }
             }
             if let Some(u) = val.get("usage") {
                 out.input_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
@@ -649,17 +714,27 @@ pub fn parse_sse_data_line(protocol: ApiProtocol, line: &str) -> ParsedSseChunk 
             }
         }
         ApiProtocol::Gemini => {
-            if let Some(parts) = val
+            if let Some(cand) = val
                 .get("candidates")
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
             {
-                for part in parts {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        out.delta.push_str(t);
+                if cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    out.terminal = true;
+                }
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            out.delta.push_str(t);
+                        }
                     }
                 }
             }
@@ -750,7 +825,12 @@ fn start_direct_api_run(
     effort: Option<String>,
 ) -> Result<AgentRunHandle, String> {
     let ws = workspace_id.trim();
-    if ws.is_empty() || ws.len() > 64 || !ws.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+    if ws.is_empty()
+        || ws.len() > 64
+        || !ws
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
         return Err("Invalid workspace ID".into());
     }
     let cfg = load_router_config_internal()?;
@@ -869,6 +949,7 @@ fn start_direct_api_run(
         let mut saw_usage = false;
         let mut non_sse_buf = String::new();
         let mut saw_delta = false;
+        let mut saw_terminal = false;
         let mut sse_error: Option<String> = None;
         if let Some(so) = stdout {
             let reader = BufReader::new(so);
@@ -890,6 +971,9 @@ fn start_direct_api_run(
                     continue;
                 }
                 let parsed = parse_sse_data_line(protocol, &line);
+                if parsed.terminal || parsed.done {
+                    saw_terminal = true;
+                }
                 if let Some(err_msg) = parsed.error {
                     sse_error = Some(err_msg);
                     break;
@@ -938,7 +1022,12 @@ fn start_direct_api_run(
         let _ = record_route_outcome_internal(&route_for_thread.id, ok, latency_ms);
         if !was_cancelled {
             if ok {
-                let _ = record_breaker_internal(&route_for_thread.provider, true, Some(3), Some(120_000));
+                let _ = record_breaker_internal(
+                    &route_for_thread.provider,
+                    true,
+                    Some(3),
+                    Some(120_000),
+                );
             } else {
                 let breaker_ctx = if code == Some(28) {
                     "Direct API request timed out".to_string()
@@ -946,7 +1035,12 @@ fn start_direct_api_run(
                     format!("{err_raw}\n{stderr_raw}")
                 };
                 if should_trip_direct_breaker(&breaker_ctx) {
-                    let _ = record_breaker_internal(&route_for_thread.provider, false, Some(3), Some(120_000));
+                    let _ = record_breaker_internal(
+                        &route_for_thread.provider,
+                        false,
+                        Some(3),
+                        Some(120_000),
+                    );
                 }
             }
         }
@@ -963,7 +1057,15 @@ fn start_direct_api_run(
             } else {
                 None
             };
-            finalize_direct_run_buffer(&mut b, was_cancelled, code, &err_raw, secret_owned.as_deref(), usage);
+            finalize_direct_run_buffer(
+                &mut b,
+                was_cancelled,
+                code,
+                &err_raw,
+                secret_owned.as_deref(),
+                usage,
+                saw_terminal,
+            );
         }
     });
 
@@ -985,29 +1087,43 @@ fn start_cli_run(
     cli_session: Option<String>,
 ) -> Result<AgentRunHandle, String> {
     let ext_ctx = build_session_extensions_context(MAX_EXTENSIONS_CONTEXT_BYTES);
-    let bound_prompt = bind_prompt_with_extensions(&prompt, ext_ctx.as_deref(), MAX_CLI_PROMPT_BYTES);
+    let bound_prompt =
+        bind_prompt_with_extensions(&prompt, ext_ctx.as_deref(), MAX_CLI_PROMPT_BYTES);
     let free_chat = provider_id == "opencode-sub"
-        && model.as_deref().is_some_and(crate::providers::is_opencode_cli_free_model);
-    let (bin, mut args) = build_cli_invocation_with_model(&provider_id, &bound_prompt, model.as_deref())?;
+        && model
+            .as_deref()
+            .is_some_and(crate::providers::is_opencode_cli_free_model);
+    let (bin, mut args) =
+        build_cli_invocation_with_model(&provider_id, &bound_prompt, model.as_deref())?;
     let trusted_repo = if free_chat {
         // Free models require OpenCode itself. Keep this chat tool-disabled.
         let dir = crate::util::hive_root()?.join("opencode-chat");
         crate::util::ensure_private_dir(&dir)?;
-        crate::util::write_json_atomic(&dir.join("opencode.json"), &serde_json::json!({
-            "agents": {"kova-chat": {"mode": "primary", "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
-            "policies": [{"action": "tool.use", "resource": "*", "effect": "deny"}]
-        }), 16 * 1024)?;
-        args.splice(0..1, ["--standalone".into(), "run".into(), "--format".into(), "json".into(),
-            "--agent".into(), "kova-chat".into()]);
+        crate::util::write_json_atomic(
+            &dir.join("opencode.json"),
+            &serde_json::json!({
+                "agents": {"kova-chat": {"mode": "primary", "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
+                "policies": [{"action": "tool.use", "resource": "*", "effect": "deny"}]
+            }),
+            16 * 1024,
+        )?;
+        args.splice(
+            0..1,
+            [
+                "--standalone".into(),
+                "run".into(),
+                "--format".into(),
+                "json".into(),
+                "--agent".into(),
+                "kova-chat".into(),
+            ],
+        );
         if let Some(session) = cli_session.as_deref().filter(|s| valid_opencode_session(s)) {
             args.splice(6..6, ["--session".into(), session.into()]);
         }
         dir
     } else {
-        let _g = harness_lock
-            .0
-            .lock()
-            .map_err(|_| "harness lock poisoned")?;
+        let _g = harness_lock.0.lock().map_err(|_| "harness lock poisoned")?;
         let trusted = read_trusted_repos()?;
         resolve_trusted_repo_with_list(Some(repo_cwd.clone()), &trusted)?
     };
@@ -1019,7 +1135,9 @@ fn start_cli_run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed starting '{bin}': {e}. Verify it is installed and signed in."))?;
+        .map_err(|e| {
+            format!("Failed starting '{bin}': {e}. Verify it is installed and signed in.")
+        })?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1060,9 +1178,15 @@ fn start_cli_run(
                 for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
                     let (text, error, session) = opencode_event(&line);
                     if let Ok(mut guard) = b.lock() {
-                        if let Some(text) = text { append_capped(&mut guard, text.as_bytes()); }
-                        if let Some(error) = error { guard.error = Some(error); }
-                        if session.is_some() { guard.cli_session = session; }
+                        if let Some(text) = text {
+                            append_capped(&mut guard, text.as_bytes());
+                        }
+                        if let Some(error) = error {
+                            guard.error = Some(error);
+                        }
+                        if session.is_some() {
+                            guard.cli_session = session;
+                        }
                     }
                 }
                 return;
@@ -1125,7 +1249,12 @@ fn start_cli_run(
                 guard.status = AgentRunStatus::Cancelled;
             } else if free_chat && (guard.error.is_some() || guard.output.is_empty()) {
                 guard.status = AgentRunStatus::Failed;
-                if guard.error.is_none() { guard.error = Some("OpenCode returned no response. Check its connection and free usage limit.".into()); }
+                if guard.error.is_none() {
+                    guard.error = Some(
+                        "OpenCode returned no response. Check its connection and free usage limit."
+                            .into(),
+                    );
+                }
             } else if code == Some(0) {
                 guard.status = AgentRunStatus::Completed;
             } else {
@@ -1163,7 +1292,11 @@ pub fn agent_run_start(
         }
     }
     let pid = provider_id.ok_or_else(|| "Provide routeId or providerId".to_string())?;
-    let cwd = if pid == "opencode-sub" && model.as_deref().is_some_and(crate::providers::is_opencode_cli_free_model) {
+    let cwd = if pid == "opencode-sub"
+        && model
+            .as_deref()
+            .is_some_and(crate::providers::is_opencode_cli_free_model)
+    {
         repo_cwd.unwrap_or_default()
     } else {
         repo_cwd.ok_or_else(|| "Provide repoCwd for CLI execution".to_string())?
@@ -1213,6 +1346,7 @@ fn finalize_direct_run_buffer(
     err_raw: &str,
     secret: Option<&str>,
     usage: Option<AgentRunUsage>,
+    saw_terminal: bool,
 ) {
     b.exit_code = code;
     b.done = true;
@@ -1227,6 +1361,11 @@ fn finalize_direct_run_buffer(
     } else if code == Some(0) && b.output.is_empty() {
         b.status = AgentRunStatus::Failed;
         b.error = Some("Direct API returned an empty response".into());
+    } else if code == Some(0) && !saw_terminal {
+        b.status = AgentRunStatus::Failed;
+        b.error = Some(
+            "Direct API stream ended before a terminal event; response marked incomplete.".into(),
+        );
     } else if code == Some(0) {
         b.status = AgentRunStatus::Completed;
     } else {
@@ -1276,16 +1415,24 @@ mod tests {
 
     #[test]
     fn opencode_json_stream_preserves_text_session_and_quota_errors() {
-        let (text, error, session) = opencode_event(r#"{"type":"text","sessionID":"ses_abc123","part":{"text":"Hello"}}"#);
+        let (text, error, session) =
+            opencode_event(r#"{"type":"text","sessionID":"ses_abc123","part":{"text":"Hello"}}"#);
         assert_eq!(text.as_deref(), Some("Hello"));
         assert_eq!(session.as_deref(), Some("ses_abc123"));
         assert!(error.is_none());
-        let (_, error, _) = opencode_event(r#"{"type":"error","error":{"message":"Free usage limit reached"}}"#);
+        let (_, error, _) =
+            opencode_event(r#"{"type":"error","error":{"message":"Free usage limit reached"}}"#);
         assert_eq!(error.as_deref(), Some("Free usage limit reached"));
         assert!(!valid_opencode_session("ses_--bad"));
-        assert!(crate::providers::is_opencode_cli_free_model("opencode/big-pickle"));
-        assert!(crate::providers::is_opencode_cli_free_model("opencode/flint-v1.1-free"));
-        assert!(!crate::providers::is_opencode_cli_free_model("opencode/paid"));
+        assert!(crate::providers::is_opencode_cli_free_model(
+            "opencode/big-pickle"
+        ));
+        assert!(crate::providers::is_opencode_cli_free_model(
+            "opencode/flint-v1.1-free"
+        ));
+        assert!(!crate::providers::is_opencode_cli_free_model(
+            "opencode/paid"
+        ));
     }
     use crate::router::ModelTier;
 
@@ -1320,9 +1467,13 @@ mod tests {
 
         // CLI model selector flag injection & valid opencode model test
         let (oc_bin, oc_args) =
-            build_cli_invocation_with_model("opencode-sub", "hi", Some("opencode-go/kimi-k3")).unwrap();
+            build_cli_invocation_with_model("opencode-sub", "hi", Some("opencode-go/kimi-k3"))
+                .unwrap();
         assert_eq!(oc_bin, "opencode");
-        assert_eq!(oc_args, vec!["run", "-m", "opencode-go/kimi-k3", "--", "hi"]);
+        assert_eq!(
+            oc_args,
+            vec!["run", "-m", "opencode-go/kimi-k3", "--", "hi"]
+        );
         assert!(build_cli_invocation_with_model("opencode-sub", "hi", Some("--evil")).is_err());
         assert!(build_cli_invocation_with_model("opencode-sub", "hi", Some("a;rm -rf /")).is_err());
     }
@@ -1330,10 +1481,22 @@ mod tests {
     #[test]
     fn opencode_zen_uses_official_endpoint_and_bearer_header() {
         let key = "zen-secret-key-42";
-        let plan = build_http_request(&sample_route("opencode-zen", "gpt-5.4-mini"), "hi", None, Some(key)).unwrap();
-        assert_eq!(plan.url, "https://opencode.ai/inference/openai/v1/chat/completions");
+        let plan = build_http_request(
+            &sample_route("opencode-zen", "gpt-5.4-mini"),
+            "hi",
+            None,
+            Some(key),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.url,
+            "https://opencode.ai/inference/openai/v1/chat/completions"
+        );
         assert!(!plan.is_loopback_http);
-        assert!(plan.headers.iter().any(|(k, v)| k == "Authorization" && v == &format!("Bearer {key}")));
+        assert!(plan
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {key}")));
 
         // Verify global OpenAI-compatible provider aliases resolve to official HTTPS endpoints.
         for (prov, expected_prefix) in [
@@ -1347,12 +1510,16 @@ mod tests {
             ("cerebras", "https://api.cerebras.ai/v1/"),
             ("nvidia", "https://integrate.api.nvidia.com/v1/"),
             ("github", "https://models.github.ai/inference/"),
-            ("qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/"),
+            (
+                "qwen",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/",
+            ),
             ("kimi", "https://api.moonshot.ai/v1/"),
             ("token-harbor", "https://tokenharbor.ai/v1/"),
             ("kilo", "https://ai-gateway.kilo.ai/api/v1/"),
         ] {
-            let p = build_http_request(&sample_route(prov, "demo-model"), "hi", None, Some("k")).unwrap();
+            let p = build_http_request(&sample_route(prov, "demo-model"), "hi", None, Some("k"))
+                .unwrap();
             assert!(p.url.starts_with(expected_prefix), "{prov} -> {}", p.url);
             assert!(!p.is_loopback_http);
         }
@@ -1366,12 +1533,16 @@ mod tests {
             anonymous.url,
             "https://ai-gateway.kilo.ai/api/v1/chat/completions"
         );
-        assert!(!anonymous.headers.iter().any(|(name, _)| name == "Authorization"));
+        assert!(!anonymous
+            .headers
+            .iter()
+            .any(|(name, _)| name == "Authorization"));
 
         let authenticated = build_http_request(&free, "hi", None, Some("test-key")).unwrap();
-        assert!(authenticated.headers.iter().any(|(name, value)| {
-            name == "Authorization" && value == "Bearer test-key"
-        }));
+        assert!(authenticated
+            .headers
+            .iter()
+            .any(|(name, value)| { name == "Authorization" && value == "Bearer test-key" }));
         let paid = sample_route("kilocode-api", "anthropic/claude-sonnet-4");
         assert!(build_http_request(&paid, "hi", None, None).is_err());
         let other_provider = sample_route("openai", "kilo-auto/free");
@@ -1381,19 +1552,42 @@ mod tests {
     #[test]
     fn http_request_places_keys_in_headers_only_and_never_in_urls() {
         let key = "secret-test-key-value-99";
-        let anth = build_http_request(&sample_route("anthropic", "claude-sonnet-4"), "hi", Some("high"), Some(key)).unwrap();
+        let anth = build_http_request(
+            &sample_route("anthropic", "claude-sonnet-4"),
+            "hi",
+            Some("high"),
+            Some(key),
+        )
+        .unwrap();
         assert!(!anth.url.contains(key));
-        assert!(anth.headers.iter().any(|(k, v)| k == "x-api-key" && v == key));
+        assert!(anth
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-api-key" && v == key));
         assert!(!anth.is_loopback_http);
 
-        let gem = build_http_request(&sample_route("gemini", "gemini-2.5-pro"), "hi", Some("low"), Some(key)).unwrap();
+        let gem = build_http_request(
+            &sample_route("gemini", "gemini-2.5-pro"),
+            "hi",
+            Some("low"),
+            Some(key),
+        )
+        .unwrap();
         assert!(!gem.url.contains(key));
-        assert!(gem.headers.iter().any(|(k, v)| k == "x-goog-api-key" && v == key));
+        assert!(gem
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == key));
 
-        let oai = build_http_request(&sample_route("openai", "gpt-4.1"), "hi", None, Some(key)).unwrap();
-        assert!(oai.headers.iter().any(|(k, v)| k == "Authorization" && v == &format!("Bearer {key}")));
+        let oai =
+            build_http_request(&sample_route("openai", "gpt-4.1"), "hi", None, Some(key)).unwrap();
+        assert!(oai
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {key}")));
 
-        let ollama = build_http_request(&sample_route("ollama", "llama3.1"), "hi", None, None).unwrap();
+        let ollama =
+            build_http_request(&sample_route("ollama", "llama3.1"), "hi", None, None).unwrap();
         assert!(ollama.is_loopback_http);
         assert!(ollama.url.starts_with("http://127.0.0.1:11434"));
 
@@ -1401,17 +1595,34 @@ mod tests {
         assert!(build_http_request(&sample_route("openai", "gpt-4.1"), "hi", None, None).is_err());
 
         // Error scrubbing redacts secret value.
-        assert_eq!(redact_secret(&format!("auth failed for {key}"), Some(key)), "auth failed for [REDACTED]");
-        let api_err = extract_http_error_message(&format!(r#"{{"error":{{"message":"Bad key {key}"}}}}"#)).unwrap();
+        assert_eq!(
+            redact_secret(&format!("auth failed for {key}"), Some(key)),
+            "auth failed for [REDACTED]"
+        );
+        let api_err =
+            extract_http_error_message(&format!(r#"{{"error":{{"message":"Bad key {key}"}}}}"#))
+                .unwrap();
         assert_eq!(redact_secret(&api_err, Some(key)), "Bad key [REDACTED]");
-        let chutes = build_http_request(&sample_route("chutes-api", "deepseek-ai/DeepSeek-V3"), "hi", None, Some(key)).unwrap();
+        let chutes = build_http_request(
+            &sample_route("chutes-api", "deepseek-ai/DeepSeek-V3"),
+            "hi",
+            None,
+            Some(key),
+        )
+        .unwrap();
         assert!(chutes.url.starts_with("https://llm.chutes.ai/v1/"));
         assert!(!chutes.is_loopback_http);
     }
 
     #[test]
     fn curl_config_enforces_tls_blocks_redirects_and_rejects_crlf() {
-        let plan = build_http_request(&sample_route("anthropic", "claude-sonnet-4"), "hi", None, Some("abc")).unwrap();
+        let plan = build_http_request(
+            &sample_route("anthropic", "claude-sonnet-4"),
+            "hi",
+            None,
+            Some("abc"),
+        )
+        .unwrap();
         let cfg = build_curl_config(&plan, 30).unwrap();
         assert!(cfg.contains("proto = \"=https\""));
         assert!(cfg.contains("tlsv1.2"));
@@ -1421,7 +1632,13 @@ mod tests {
         assert!(cfg.contains("speed-limit = 1"));
         assert!(cfg.contains("speed-time = 20"));
 
-        let bad_plan = build_http_request(&sample_route("anthropic", "claude-sonnet-4"), "hi", None, Some("abc\r\nX-Evil: 1")).unwrap();
+        let bad_plan = build_http_request(
+            &sample_route("anthropic", "claude-sonnet-4"),
+            "hi",
+            None,
+            Some("abc\r\nX-Evil: 1"),
+        )
+        .unwrap();
         assert!(build_curl_config(&bad_plan, 30).is_err());
     }
 
@@ -1443,7 +1660,10 @@ mod tests {
             "Failed writing request config: broken pipe",
             "Direct API returned an empty response",
         ] {
-            assert!(!should_trip_direct_breaker(non_trip), "must not trip breaker: {non_trip:?}");
+            assert!(
+                !should_trip_direct_breaker(non_trip),
+                "must not trip breaker: {non_trip:?}"
+            );
         }
         for trip in [
             "curl: (28) timeout",
@@ -1455,7 +1675,10 @@ mod tests {
             "curl: (56) Recv failure: Connection reset by peer",
             "error on port 4040 upstream unreachable",
         ] {
-            assert!(should_trip_direct_breaker(trip), "must trip breaker: {trip:?}");
+            assert!(
+                should_trip_direct_breaker(trip),
+                "must trip breaker: {trip:?}"
+            );
         }
     }
 
@@ -1484,9 +1707,12 @@ mod tests {
             exit_code: None,
             error: None,
         };
-        finalize_direct_run_buffer(&mut empty_200, false, Some(0), "", None, None);
+        finalize_direct_run_buffer(&mut empty_200, false, Some(0), "", None, None, true);
         assert_eq!(empty_200.status, AgentRunStatus::Failed);
-        assert_eq!(empty_200.error.as_deref(), Some("Direct API returned an empty response"));
+        assert_eq!(
+            empty_200.error.as_deref(),
+            Some("Direct API returned an empty response")
+        );
 
         let mut err_200 = RunBuffer {
             cli_session: None,
@@ -1497,7 +1723,15 @@ mod tests {
             exit_code: None,
             error: None,
         };
-        finalize_direct_run_buffer(&mut err_200, false, Some(0), "bad key sk-secret", Some("sk-secret"), None);
+        finalize_direct_run_buffer(
+            &mut err_200,
+            false,
+            Some(0),
+            "bad key sk-secret",
+            Some("sk-secret"),
+            None,
+            true,
+        );
         assert_eq!(err_200.status, AgentRunStatus::Failed);
         assert_eq!(err_200.error.as_deref(), Some("bad key [REDACTED]"));
 
@@ -1510,7 +1744,7 @@ mod tests {
             exit_code: None,
             error: None,
         };
-        finalize_direct_run_buffer(&mut ok_200, false, Some(0), "", None, None);
+        finalize_direct_run_buffer(&mut ok_200, false, Some(0), "", None, None, true);
         assert_eq!(ok_200.status, AgentRunStatus::Completed);
         assert_eq!(ok_200.error, None);
     }
@@ -1534,14 +1768,51 @@ mod tests {
         );
         assert_eq!(o.delta, "lo");
         assert_eq!((o.input_tokens, o.output_tokens), (Some(5), Some(7)));
-        assert!(parse_sse_data_line(ApiProtocol::OpenAiCompat, "data: [DONE]").done);
+        let done = parse_sse_data_line(ApiProtocol::OpenAiCompat, "data: [DONE]");
+        assert!(done.done);
+        assert!(done.terminal);
+
+        let o_finish = parse_sse_data_line(
+            ApiProtocol::OpenAiCompat,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        );
+        assert!(o_finish.terminal);
+        assert!(!o_finish.done, "usage chunks can follow finish_reason");
+
+        let a_stop =
+            parse_sse_data_line(ApiProtocol::Anthropic, r#"data: {"type":"message_stop"}"#);
+        assert!(a_stop.done && a_stop.terminal);
 
         let g = parse_sse_data_line(
             ApiProtocol::Gemini,
             r#"data: {"candidates":[{"content":{"parts":[{"text":"!"}]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":11}}"#,
         );
         assert_eq!(g.delta, "!");
+        assert!(!g.terminal);
         assert_eq!((g.input_tokens, g.output_tokens), (Some(9), Some(11)));
+        let g_done = parse_sse_data_line(
+            ApiProtocol::Gemini,
+            r#"data: {"candidates":[{"finishReason":"STOP"}]}"#,
+        );
+        assert!(g_done.terminal);
+
+        let mut partial = RunBuffer {
+            cli_session: None,
+            output: "partial reply".into(),
+            status: AgentRunStatus::Running,
+            usage: None,
+            done: false,
+            exit_code: None,
+            error: None,
+        };
+        finalize_direct_run_buffer(&mut partial, false, Some(0), "", None, None, false);
+        assert_eq!(partial.status, AgentRunStatus::Failed);
+        assert_eq!(partial.output, "partial reply");
+        assert!(partial
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("incomplete"));
     }
 
     #[test]
@@ -1571,7 +1842,10 @@ mod tests {
             "[Active KOVA extensions]\n- ctx\n\nfix auth"
         );
         // If prepending would exceed max_bytes, preserve the user prompt unmodified.
-        assert_eq!(bind_prompt_with_extensions("fix auth", Some(&"x".repeat(80)), 40), "fix auth");
+        assert_eq!(
+            bind_prompt_with_extensions("fix auth", Some(&"x".repeat(80)), 40),
+            "fix auth"
+        );
     }
 
     #[test]
@@ -1585,7 +1859,15 @@ mod tests {
             exit_code: None,
             error: None,
         };
-        finalize_direct_run_buffer(&mut timed_out, false, Some(28), "curl: (28) timeout", Some("sk-secret"), None);
+        finalize_direct_run_buffer(
+            &mut timed_out,
+            false,
+            Some(28),
+            "curl: (28) timeout",
+            Some("sk-secret"),
+            None,
+            false,
+        );
         assert!(timed_out.done);
         assert_eq!(timed_out.status, AgentRunStatus::Failed);
         assert!(timed_out.error.as_deref().unwrap().contains("timed out"));
@@ -1599,7 +1881,15 @@ mod tests {
             exit_code: None,
             error: None,
         };
-        finalize_direct_run_buffer(&mut failed, false, Some(22), "401 bad key sk-secret-99", Some("sk-secret-99"), None);
+        finalize_direct_run_buffer(
+            &mut failed,
+            false,
+            Some(22),
+            "401 bad key sk-secret-99",
+            Some("sk-secret-99"),
+            None,
+            false,
+        );
         assert_eq!(failed.status, AgentRunStatus::Failed);
         assert_eq!(failed.error.as_deref(), Some("401 bad key [REDACTED]"));
     }
