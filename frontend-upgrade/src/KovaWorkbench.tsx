@@ -31,6 +31,7 @@ type DesktopToolStatus = {
   doctorStatus: string | null;
   doctorIssues: string[];
   doctorSummary: string | null;
+  mcpAvailable: boolean;
   usable: boolean;
   installHint: string;
 };
