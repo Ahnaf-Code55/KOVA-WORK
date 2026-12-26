@@ -971,11 +971,14 @@ export default function KovaWorkbench({
                     <div className="kwb-card-head">
                       <span className="kwb-card-title">{t.id === 'deskdive' ? 'DeskDive' : 'Freefall'}</span>
                       <span className="kwb-badge" data-state={t.installed ? (t.id === 'deskdive' ? (t.usable ? 'live' : 'warn') : 'live') : undefined}>
-                        {!t.installed ? 'Not installed' : t.id === 'deskdive' ? (t.usable ? 'Ready' : 'Issues') : 'Installed'}
+                        {!t.installed ? 'Not installed' : t.id === 'deskdive' ? (t.usable ? 'Discovered' : t.doctorOk ? 'Not connected' : 'Issues') : 'Installed'}
                       </span>
                     </div>
                     {t.path && <div className="kwb-kv"><span>Path</span><code title={t.path}>{t.path}</code></div>}
                     {t.doctorSummary && <div className="kwb-kv"><span>Doctor</span><code title={t.doctorSummary}>{t.doctorSummary}</code></div>}
+                    {t.id === 'deskdive' && t.doctorOk && !t.mcpDiscovered && (
+                      <p className="kwb-note">Enable the DeskDive MCP server with its control and session tools in Extensions.</p>
+                    )}
                     {t.doctorIssues && t.doctorIssues.length > 0 && (
                       <ul className="kwb-issues">
                         {t.doctorIssues.map((iss, i) => <li key={i}>{iss}</li>)}
