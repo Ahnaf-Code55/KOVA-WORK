@@ -6648,10 +6648,8 @@ pub(crate) fn approve_engine_run_inner(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn engine_run_start(
-    engine_state: State<'_, AgentEngineState>,
-    store_state: State<'_, AgentStoreState>,
-    harness_lock: State<'_, HarnessLock>,
+pub async fn engine_run_start(
+    app: tauri::AppHandle,
     workspace_id: String,
     provider: String,
     model: String,
@@ -6666,24 +6664,31 @@ pub fn engine_run_start(
     capabilities: Option<EngineCapabilities>,
     effort: Option<String>,
 ) -> Result<EngineRunHandle, String> {
-    start_engine_run_inner(
-        engine_state.inner(),
-        store_state.inner(),
-        workspace_id,
-        provider,
-        model,
-        repo_cwd,
-        prompt,
-        session_id,
-        secret_name,
-        max_turns,
-        permission_mode,
-        system_prompt,
-        tool_access,
-        Some(&harness_lock),
-        capabilities,
-        effort,
-    )
+    use tauri::Manager;
+    crate::util::run_blocking(move || {
+        let engine_state = app.state::<AgentEngineState>();
+        let store_state = app.state::<AgentStoreState>();
+        let harness_lock = app.state::<HarnessLock>();
+        start_engine_run_inner(
+            engine_state.inner(),
+            store_state.inner(),
+            workspace_id,
+            provider,
+            model,
+            repo_cwd,
+            prompt,
+            session_id,
+            secret_name,
+            max_turns,
+            permission_mode,
+            system_prompt,
+            tool_access,
+            Some(&harness_lock),
+            capabilities,
+            effort,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
