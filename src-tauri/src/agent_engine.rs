@@ -4444,13 +4444,17 @@ fn dispatch_turn_http(
             }
             let mut full_msgs = vec![json!({ "role": "system", "content": system_prompt })];
             full_msgs.extend_from_slice(messages);
+            let is_router = base.contains("openrouter") || model.to_ascii_lowercase().contains("auto");
             let mut payload = json!({
                 "model": model,
-                "max_tokens": 32768,
                 "stream": true,
                 "messages": full_msgs
             });
-            if provider_label == "openai-api"
+            if !is_router {
+                payload["max_tokens"] = json!(32768);
+            }
+            if !is_router
+                && provider_label == "openai-api"
                 && matches!(
                     model,
                     "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1"
@@ -4466,7 +4470,7 @@ fn dispatch_turn_http(
                 payload["tools"] =
                     filter_tools_for_tier(tool_definitions_openai_with_mcp(dynamic_mcp), tool_tier);
             }
-            if !is_loopback_http {
+            if !is_loopback_http && !is_router {
                 payload["stream_options"] = json!({ "include_usage": true });
             }
             (format!("{base}/chat/completions"), payload.to_string())
