@@ -54,7 +54,13 @@ const MAX_WRITE_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_MATCHES: usize = 50;
 const MAX_STORED_ENGINE_RUNS: usize = 16;
 const MAX_DYNAMIC_MCP_TOOLS: usize = 24;
-const HTTP_TURN_TIMEOUT_SECS: u64 = 90;
+/// Total cap for one streaming HTTP turn. Long enough that any realistic
+/// provider generation finishes; the real guard is the 20s low-speed idle
+/// timeout, so a stalled stream still fails fast while an active stream can
+/// run well past the old fixed 90s deadline.
+const HTTP_STREAM_MAX_SECS: u64 = 3600;
+/// Seconds with transfer speed under 1 byte/s before curl aborts a stream.
+const HTTP_STREAM_IDLE_SECS: u64 = 20;
 const MAX_IDENTICAL_TOOL_CALLS: usize = 3;
 const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 3;
 const MAX_TOOL_CALLS_PER_TURN: usize = 64;
@@ -554,7 +560,7 @@ pub(crate) fn tool_definitions_openai_with_mcp(dynamic_mcp: &[MountedMcpTool]) -
         }}),
         json!({ "type": "function", "function": {
             "name": "run_command",
-            "description": "Run a finite allowlisted command in the repository.",
+            "description": "Run a finite allowlisted command in the repo. Structured argv only — no shell, so '2>/dev/null', pipes, or ';' are invalid; stderr is captured for you.",
             "parameters": { "type": "object", "required": ["bin"], "properties": {
                 "bin": { "type": "string" },
                 "args": { "type": "array", "items": { "type": "string" } }
@@ -2681,6 +2687,25 @@ pub fn resolve_contained_path(
     Err("Invalid target path".into())
 }
 
+/// Discard a trailing literal stderr-to-null redirection token (`2>/dev/null`,
+/// optionally followed by `;` or `&`) that a model may append to a structured
+/// argv list. Commands are executed without a shell, so such a token would be
+/// passed to the binary as a literal argument (e.g. `find` fails with
+/// "paths must precede expression"). Only the exact trailing literal is
+/// dropped; arbitrary shell syntax elsewhere is left untouched and rejected
+/// by the command allowlist.
+fn discard_trailing_stderr_null_redirect(bin: &str, args: &mut Vec<String>) {
+    if args.is_empty() || bin.trim() != "find" {
+        return;
+    }
+    while args
+        .last()
+        .is_some_and(|a| matches!(a.trim_end_matches([';', '&']).trim(), "2>/dev/null"))
+    {
+        args.pop();
+    }
+}
+
 fn validate_allowed_command(bin: &str, args: &[String]) -> Result<(), String> {
     let clean = bin.trim();
     if !ALLOWED_EXEC_BINS.contains(&clean) {
@@ -3207,6 +3232,7 @@ pub(crate) fn execute_tool_with_runtime(
             {
                 args.remove(0);
             }
+            discard_trailing_stderr_null_redirect(&bin, &mut args);
             validate_allowed_command(&bin, &args)?;
             let mut cmd = no_window(Command::new(bin.trim()));
             cmd.args(&args).current_dir(repo_root);
@@ -4481,8 +4507,10 @@ fn dispatch_turn_http(
         body,
     };
     let mut cfg =
-        build_curl_config(&plan, HTTP_TURN_TIMEOUT_SECS).map_err(|e| redact_secret(&e, secret))?;
-    cfg.push_str("connect-timeout = 10\nspeed-limit = 1\nspeed-time = 20\n");
+        build_curl_config(&plan, HTTP_STREAM_MAX_SECS).map_err(|e| redact_secret(&e, secret))?;
+    cfg.push_str(&format!(
+        "connect-timeout = 10\nspeed-limit = 1\nspeed-time = {HTTP_STREAM_IDLE_SECS}\n"
+    ));
     let body_file =
         PrivateTempBody::write(plan.body.as_bytes()).map_err(|e| redact_secret(&e, secret))?;
     let body_arg = body_file.curl_arg();
@@ -4823,7 +4851,9 @@ fn record_event_seq(slot: Option<&AtomicI64>, seq: i64) {
 
 fn friendly_http_error(code: i32, stderr: &str) -> String {
     if code == 28 {
-        return format!("Model turn timed out after {HTTP_TURN_TIMEOUT_SECS}s");
+        return format!(
+            "Model stream timed out: no data received for {HTTP_STREAM_IDLE_SECS}s (stalled connection). Retry, or pick another model."
+        );
     }
     let trimmed = stderr.trim();
     if code == 22 {
@@ -7466,7 +7496,10 @@ mod tests {
             friendly_http_error(22, "curl: (22) The requested URL returned error: 401")
                 .contains("Secret vault")
         );
+        // Streaming turns are no longer capped at a fixed 90s total deadline;
+        // the code-28 message must point at a stalled connection instead.
         assert!(friendly_http_error(28, "").contains("timed out"));
+        assert!(friendly_http_error(28, "").contains("stalled"));
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -8164,6 +8197,54 @@ mod tests {
             "browser_action",
             true
         ));
+    }
+
+    #[test]
+    fn find_discards_trailing_stderr_null_redirect_without_shell() {
+        // Trailing literal `2>/dev/null;` is dropped instead of being passed
+        // to find as a bogus path expression.
+        let mut args = vec![
+            ".".to_string(),
+            "-name".to_string(),
+            "*.txt".to_string(),
+            "2>/dev/null;".to_string(),
+        ];
+        discard_trailing_stderr_null_redirect("find", &mut args);
+        assert_eq!(args, vec![".", "-name", "*.txt"]);
+
+        // `2>/dev/null` and `2>/dev/null &` variants are also discarded.
+        let mut args2 = vec![".".to_string(), "2>/dev/null".to_string()];
+        discard_trailing_stderr_null_redirect("find", &mut args2);
+        assert_eq!(args2, vec!["."]);
+
+        // Non-find commands keep their args untouched.
+        let mut args3 = vec![".".to_string(), "2>/dev/null;".to_string()];
+        discard_trailing_stderr_null_redirect("grep", &mut args3);
+        assert_eq!(args3.len(), 2);
+
+        // Non-literal shell syntax is NOT silently dropped anywhere.
+        let mut args4 = vec![".".to_string(), "; rm -rf /".to_string()];
+        discard_trailing_stderr_null_redirect("find", &mut args4);
+        assert_eq!(args4.len(), 2);
+
+        // Structured find with a spaced path and trailing redirect succeeds
+        // end-to-end through the tool dispatcher (no shell involved).
+        let repo = temp_repo("find-redirect");
+        fs::create_dir_all(repo.join("my spaced dir")).unwrap();
+        fs::write(repo.join("my spaced dir/needle.txt"), b"x").unwrap();
+        let out = execute_tool(
+            &repo,
+            "company",
+            None,
+            &ToolCall {
+                id: "f1".into(),
+                name: "run_command".into(),
+                args: json!({ "bin": "find", "args": [".", "-name", "needle.txt", "2>/dev/null;"] }),
+            },
+        );
+        assert!(out.ok, "output: {}", out.output);
+        assert!(out.output.contains("needle.txt"), "output: {}", out.output);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
