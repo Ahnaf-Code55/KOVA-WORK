@@ -260,7 +260,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kova-deskdive-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         assert!(deskdive_in_local_appdata(&dir).is_none());
-        let exe = dir.join("DeskDive/bin/deskdive.exe");
+        let exe = dir.join("DeskDive").join("bin").join("deskdive.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"test").unwrap();
         assert_eq!(deskdive_in_local_appdata(&dir), Some(exe.to_string_lossy().into_owned()));

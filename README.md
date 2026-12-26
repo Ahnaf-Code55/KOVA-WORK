@@ -74,5 +74,5 @@ cd frontend-upgrade && npm ci && npm run dev
 <div align="center">
   <img src="docs/kova-logo-v2.png" alt="KOVA AGENT" width="44" />
   <br />
-  <sub>MIT License — see <a href="LICENSE">LICENSE</a></sub>
+  <sub>Source-Available (Pre-Launch) License — see <a href="LICENSE">LICENSE</a></sub>
 </div>

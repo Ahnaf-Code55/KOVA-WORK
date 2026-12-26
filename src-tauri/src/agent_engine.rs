@@ -1226,6 +1226,12 @@ fn canonicalize_json_value(val: &Value) -> Value {
     }
 }
 
+fn tool_turn_signature(response: &TurnResponse, outcomes: &[ToolOutcome]) -> String {
+    let calls: Vec<_> = response.tool_calls.iter().map(|call| (&call.name, canonical_args_string(&call.args))).collect();
+    let results: Vec<_> = outcomes.iter().map(|outcome| (&outcome.name, outcome.ok, &outcome.output)).collect();
+    sha256_hex(json!([response.text, calls, results]).to_string().as_bytes())
+}
+
 fn canonical_args_string(val: &Value) -> String {
     canonicalize_json_value(val).to_string()
 }
@@ -2706,6 +2712,59 @@ fn discard_trailing_stderr_null_redirect(bin: &str, args: &mut Vec<String>) {
     }
 }
 
+/// Quote-aware whitespace split for a command string packed into `bin`.
+/// Respects single/double quotes and backslash escapes so paths with spaces
+/// (e.g. `ls "/mnt/my drive/file"`) stay one argument instead of being split
+/// into literal-quote fragments.
+fn split_shell_command(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+        } else {
+            match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        has_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                other => {
+                    cur.push(other);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
 fn validate_allowed_command(bin: &str, args: &[String]) -> Result<(), String> {
     let clean = bin.trim();
     if !ALLOWED_EXEC_BINS.contains(&clean) {
@@ -3216,10 +3275,20 @@ pub(crate) fn execute_tool_with_runtime(
                 .unwrap_or_default();
             // If the model packed "ls -la" into `bin`/`command`/`cmd` with empty `args`, split it safely.
             if args.is_empty() && bin.contains(char::is_whitespace) {
-                let parts: Vec<String> = bin.split_whitespace().map(str::to_string).collect();
+                let parts = split_shell_command(&bin);
                 if let Some((first, rest)) = parts.split_first() {
                     bin = first.clone();
                     args = rest.to_vec();
+                }
+            }
+            // Strip matching surrounding quotes the model may have left in args.
+            for a in args.iter_mut() {
+                let t = a.trim();
+                if t.len() >= 2
+                    && ((t.starts_with('"') && t.ends_with('"'))
+                        || (t.starts_with('\'') && t.ends_with('\'')))
+                {
+                    *a = t[1..t.len() - 1].to_string();
                 }
             }
             // Avoid accidental duplicate leading binary name (e.g. bin="ls", args=["ls", "-la"]).
@@ -4477,13 +4546,18 @@ fn dispatch_turn_http(
             }
             let mut full_msgs = vec![json!({ "role": "system", "content": system_prompt })];
             full_msgs.extend_from_slice(messages);
+            let is_router = tauri::Url::parse(&base).ok().and_then(|url| url.host_str().map(str::to_owned)).as_deref() == Some("openrouter.ai")
+                && matches!(model, "openrouter/auto" | "auto");
             let mut payload = json!({
                 "model": model,
-                "max_tokens": 32768,
                 "stream": true,
                 "messages": full_msgs
             });
-            if provider_label == "openai-api"
+            if !is_router {
+                payload["max_tokens"] = json!(32768);
+            }
+            if !is_router
+                && provider_label == "openai-api"
                 && matches!(
                     model,
                     "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "o3" | "o4-mini" | "o1"
@@ -4499,7 +4573,7 @@ fn dispatch_turn_http(
                 payload["tools"] =
                     filter_tools_for_tier(tool_definitions_openai_with_mcp(dynamic_mcp), tool_tier);
             }
-            if !is_loopback_http {
+            if !is_loopback_http && !is_router {
                 payload["stream_options"] = json!({ "include_usage": true });
             }
             (format!("{base}/chat/completions"), payload.to_string())
@@ -5349,6 +5423,9 @@ where
     let mut limit_reason = "KOVA paused after reaching its run limit.".to_string();
     let mut consecutive_search_fails: usize = 0;
     let mut identical_call_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut no_progress_streak: usize = 0;
+    let mut last_turn_sig: Option<String> = None;
+    let mut halt_no_progress = false;
     let mut last_read_results: HashMap<(String, String), (String, usize)> = HashMap::new();
     let mut consecutive_tool_fails: HashMap<String, usize> = HashMap::new();
     let mut file_hash_history: HashMap<String, Vec<String>> = HashMap::new();
@@ -5376,6 +5453,10 @@ where
     }
 
     for turn in 1..=limit {
+        if halt_no_progress {
+            limit_reason = "KOVA paused: model stopped making progress (repeated identical tool calls).".to_string();
+            break;
+        }
         if cancelled.load(Ordering::Relaxed) {
             if let Some(st) = store {
                 if let Ok(conn) = st.0.lock() {
@@ -5788,6 +5869,15 @@ where
                 ));
             }
         }
+
+        let signature = tool_turn_signature(&resp, &turn_outcomes);
+        if last_turn_sig.as_deref() == Some(signature.as_str()) {
+            no_progress_streak += 1;
+        } else {
+            no_progress_streak = 0;
+        }
+        last_turn_sig = Some(signature);
+        halt_no_progress = no_progress_streak >= 2;
 
         // Push assistant message carrying tool calls, then append protocol-matched tool results.
         match protocol {
@@ -6722,6 +6812,41 @@ mod tests {
     use super::*;
     use crate::agent_store::{create_session, verify_session_chain};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn split_shell_command_keeps_quoted_paths_together() {
+        assert_eq!(
+            split_shell_command("ls \"/mnt/game-files/OQVIAN OFFICE/OQVIAN SPACE/Test\""),
+            vec!["ls", "/mnt/game-files/OQVIAN OFFICE/OQVIAN SPACE/Test"]
+        );
+        assert_eq!(
+            split_shell_command("ls '/tmp/a b/c'"),
+            vec!["ls", "/tmp/a b/c"]
+        );
+        assert_eq!(split_shell_command("echo hi"), vec!["echo", "hi"]);
+    }
+
+    #[test]
+    fn tool_turn_signature_tracks_text_and_results_without_call_ids() {
+        let mut response = TurnResponse {
+            text: "first".into(),
+            tool_calls: vec![ToolCall { id: "1".into(), name: "read_file".into(), args: json!({"path": "a"}) }],
+            input_tokens: 0, output_tokens: 0, tool_args_errors: vec![], incomplete: None,
+        };
+        let mut outcome = ToolOutcome {
+            call_id: "1".into(), name: "read_file".into(), ok: true, output: "a".into(),
+            summary: String::new(), running: false, change: None,
+        };
+        let original = tool_turn_signature(&response, &[outcome.clone()]);
+        response.tool_calls[0].id = "2".into();
+        outcome.call_id = "2".into();
+        assert_eq!(original, tool_turn_signature(&response, &[outcome.clone()]));
+        response.text = "other".into();
+        assert_ne!(original, tool_turn_signature(&response, &[outcome.clone()]));
+        response.text = "first".into();
+        outcome.output = "b".into();
+        assert_ne!(original, tool_turn_signature(&response, &[outcome]));
+    }
 
     fn temp_repo(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
