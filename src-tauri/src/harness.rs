@@ -172,7 +172,11 @@ fn validate_external_url(raw: &str) -> Result<String, String> {
 /// Opens the native OS folder chooser dialog and returns the canonicalized
 /// selected directory (or `None` when the user cancels).
 #[tauri::command]
-pub fn harness_pick_folder(initial: Option<String>) -> Result<Option<String>, String> {
+pub async fn harness_pick_folder(initial: Option<String>) -> Result<Option<String>, String> {
+    crate::util::run_blocking(move || harness_pick_folder_blocking(initial)).await
+}
+
+fn harness_pick_folder_blocking(initial: Option<String>) -> Result<Option<String>, String> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let start_dir = initial
         .as_deref()
@@ -439,7 +443,12 @@ fn run_check(name: &str, prog: &str, args: &[&str], cwd: &Path) -> GateCheckResu
 /// Hard Verification Gate: runs safe fixed checks ONLY inside explicitly trusted
 /// repositories (`trusted-repos.json`) with a 60s timeout and 256 KB stream caps.
 #[tauri::command]
-pub fn harness_verify(
+pub async fn harness_verify(app: tauri::AppHandle, repo_cwd: Option<String>) -> Result<VerifyReport, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || harness_verify_blocking(app.state::<HarnessLock>(), repo_cwd)).await
+}
+
+pub fn harness_verify_blocking(
     lock: State<'_, HarnessLock>,
     repo_cwd: Option<String>,
 ) -> Result<VerifyReport, String> {
@@ -693,7 +702,14 @@ pub fn harness_worktree_list(repo_cwd: Option<String>) -> Result<Vec<WorktreeInf
 }
 
 #[tauri::command]
-pub fn harness_worktree_create(
+pub async fn harness_worktree_create(
+    task_id: String,
+    repo_cwd: Option<String>,
+) -> Result<WorktreeInfo, String> {
+    crate::util::run_blocking(move || harness_worktree_create_blocking(task_id, repo_cwd)).await
+}
+
+pub fn harness_worktree_create_blocking(
     task_id: String,
     repo_cwd: Option<String>,
 ) -> Result<WorktreeInfo, String> {
@@ -702,7 +718,15 @@ pub fn harness_worktree_create(
 }
 
 #[tauri::command]
-pub fn harness_worktree_remove(
+pub async fn harness_worktree_remove(
+    task_id: String,
+    repo_cwd: Option<String>,
+    force: Option<bool>,
+) -> Result<bool, String> {
+    crate::util::run_blocking(move || harness_worktree_remove_blocking(task_id, repo_cwd, force)).await
+}
+
+pub fn harness_worktree_remove_blocking(
     task_id: String,
     repo_cwd: Option<String>,
     force: Option<bool>,

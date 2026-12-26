@@ -320,7 +320,11 @@ pub struct SecretBackendInfo {
 }
 
 #[tauri::command]
-pub fn secrets_backend_info() -> SecretBackendInfo {
+pub async fn secrets_backend_info() -> Result<SecretBackendInfo, String> {
+    crate::util::run_blocking(|| Ok(secrets_backend_info_blocking())).await
+}
+
+fn secrets_backend_info_blocking() -> SecretBackendInfo {
     let kc = detect_keychain_backend();
     SecretBackendInfo {
         backend: if kc.is_some() {
@@ -430,7 +434,12 @@ pub(crate) fn write_secret_internal(name: &str, value: &str) -> Result<SecretMet
 }
 
 #[tauri::command]
-pub fn secrets_set(
+pub async fn secrets_set(app: tauri::AppHandle, name: String, value: String) -> Result<SecretMeta, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || secrets_set_blocking(app.state::<SecretVaultLock>(), name, value)).await
+}
+
+fn secrets_set_blocking(
     lock: State<'_, SecretVaultLock>,
     name: String,
     value: String,
@@ -440,7 +449,12 @@ pub fn secrets_set(
 }
 
 #[tauri::command]
-pub fn secrets_delete(lock: State<'_, SecretVaultLock>, name: String) -> Result<bool, String> {
+pub async fn secrets_delete(app: tauri::AppHandle, name: String) -> Result<bool, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || secrets_delete_blocking(app.state::<SecretVaultLock>(), name)).await
+}
+
+fn secrets_delete_blocking(lock: State<'_, SecretVaultLock>, name: String) -> Result<bool, String> {
     if !valid_secret_name(&name) {
         return Err("Invalid secret name".to_string());
     }

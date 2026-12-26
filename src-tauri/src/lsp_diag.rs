@@ -471,7 +471,16 @@ pub(crate) fn run_lsp_diagnostics_with_trusted(
 /// inside explicitly trusted repositories (`trusted-repos.json`), returning
 /// normalized line-accurate diagnostics capped at 60 items.
 #[tauri::command]
-pub fn harness_lsp_diagnostics(
+pub async fn harness_lsp_diagnostics(
+    repo_cwd: Option<String>,
+    lang: Option<String>,
+    file_filter: Option<String>,
+    severity_filter: Option<String>,
+) -> Result<LspDiagnosticsReport, String> {
+    crate::util::run_blocking(move || harness_lsp_diagnostics_blocking(repo_cwd, lang, file_filter, severity_filter)).await
+}
+
+pub fn harness_lsp_diagnostics_blocking(
     repo_cwd: Option<String>,
     lang: Option<String>,
     file_filter: Option<String>,

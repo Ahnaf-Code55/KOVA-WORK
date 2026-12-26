@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { detectRunTarget } from './engineRouting';
+import { runPollDelay } from './agentRun';
 import { isOpenCodeFreeModel } from './lastModel';
 import { PREVIEW_PROVIDERS } from './providersCatalog';
 import { TRUSTED_REPOS_CHANGED_EVENT, emitTrustedReposChanged, loadLastFolder, pickAndTrustFolder, pickFolderOnly } from './pickFolder';
@@ -60,7 +61,7 @@ type EnginePoll = {
 type ActiveRun = { runId: string; turnId: string; mode: 'cli' | 'engine' };
 
 const STREAM_SAVE_THROTTLE_MS = 1000;
-const POLL_INTERVAL_MS = 220;
+const POLL_INTERVAL_MS = runPollDelay(0);
 const DEFAULT_MAX_TOKENS_BUDGET = 250_000;
 
 function formatTokenCount(count: number): string {
@@ -803,6 +804,8 @@ export default function KovaWorkRun({
     if (!available || !activeRun) return;
     let alive = true;
     let timer: number | undefined;
+    let lastSnapshot = '';
+    let unchangedPolls = 0;
     const { runId, turnId, mode } = activeRun;
 
     const isCurrent = () => (
@@ -816,39 +819,46 @@ export default function KovaWorkRun({
       if (mode === 'engine') {
         invoke<EnginePoll>('engine_run_poll', { runId }).then(res => {
           if (!isCurrent()) return;
-          setPendingApproval(res.done ? null : (res.pendingApproval ?? null));
-          setTurns(prev => prev.map(t => (
-            t.id === turnId
-              ? {
-                ...t,
-                output: res.text,
-                plan: res.plan || t.plan,
-                toolCalls: res.toolCalls,
-                usage: res.usage,
-                sessionId: res.sessionId,
-                fallbackFrom: typeof res.fallbackFrom === 'string' && res.fallbackFrom.trim()
-                  ? res.fallbackFrom.trim()
-                  : t.fallbackFrom,
-                maxTokensBudget: typeof res.maxTokensBudget === 'number' && Number.isFinite(res.maxTokensBudget) && res.maxTokensBudget > 0
-                  ? res.maxTokensBudget
-                  : t.maxTokensBudget,
-                endSeq: typeof res.lastEventSeq === 'number' && Number.isFinite(res.lastEventSeq) && res.lastEventSeq >= 0
-                  ? Math.floor(res.lastEventSeq)
-                  : t.endSeq,
-                durationMs: res.done && t.startedAt
-                  ? Math.max(100, Date.now() - t.startedAt)
-                  : t.durationMs,
-                status: res.done ? (res.status === 'completed' ? 'done' : res.status === 'limited' ? 'limited' : 'error') : 'running',
-                error: res.error ?? (res.status === 'cancelled' ? 'Cancelled' : ''),
-              }
-              : t
-          )));
+          const snapshot = JSON.stringify(res);
+          if (snapshot !== lastSnapshot) {
+            lastSnapshot = snapshot;
+            unchangedPolls = 0;
+            setPendingApproval(res.done ? null : (res.pendingApproval ?? null));
+            setTurns(prev => prev.map(t => (
+              t.id === turnId
+                ? {
+                  ...t,
+                  output: res.text,
+                  plan: res.plan || t.plan,
+                  toolCalls: res.toolCalls,
+                  usage: res.usage,
+                  sessionId: res.sessionId,
+                  fallbackFrom: typeof res.fallbackFrom === 'string' && res.fallbackFrom.trim()
+                    ? res.fallbackFrom.trim()
+                    : t.fallbackFrom,
+                  maxTokensBudget: typeof res.maxTokensBudget === 'number' && Number.isFinite(res.maxTokensBudget) && res.maxTokensBudget > 0
+                    ? res.maxTokensBudget
+                    : t.maxTokensBudget,
+                  endSeq: typeof res.lastEventSeq === 'number' && Number.isFinite(res.lastEventSeq) && res.lastEventSeq >= 0
+                    ? Math.floor(res.lastEventSeq)
+                    : t.endSeq,
+                  durationMs: res.done && t.startedAt
+                    ? Math.max(100, Date.now() - t.startedAt)
+                    : t.durationMs,
+                  status: res.done ? (res.status === 'completed' ? 'done' : res.status === 'limited' ? 'limited' : 'error') : 'running',
+                  error: res.error ?? (res.status === 'cancelled' ? 'Cancelled' : ''),
+                }
+                : t
+            )));
+          } else {
+            unchangedPolls++;
+          }
           if (res.done) {
             activeRunRef.current = null;
             setActiveRun(null);
             return;
           }
-          timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+          timer = window.setTimeout(poll, runPollDelay(unchangedPolls));
         }, reason => {
           if (!isCurrent()) return;
           setPendingApproval(null);

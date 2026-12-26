@@ -59,7 +59,7 @@ type DesktopToolStatus = {
   path?: string | null;
   doctorOk: boolean;
   doctorSummary?: string | null;
-  doctorStatus: string;
+  doctorStatus: string | null;
   failedChecks: string[];
   installHint: string;
 };

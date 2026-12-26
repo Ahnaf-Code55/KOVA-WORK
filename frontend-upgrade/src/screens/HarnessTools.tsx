@@ -440,7 +440,7 @@ export default function HarnessTools() {
   const [task, setTask] = useState('');
   const [trees, setTrees] = useState<Worktree[]>([]);
   const [checks, setChecks] = useState<Check[] | null>(null);
-  const [desktopTools, setDesktopTools] = useState<{ id: string; installed: boolean; doctorOk: boolean; doctorStatus: string; failedChecks: string[]; installHint: string }[]>([]);
+  const [desktopTools, setDesktopTools] = useState<{ id: string; installed: boolean; doctorOk: boolean; doctorStatus: string | null; failedChecks: string[]; installHint: string }[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [markdown, setMarkdown] = useState('');
@@ -568,7 +568,7 @@ export default function HarnessTools() {
     <section className="kova-ops-panel"><h2>Desktop tool readiness</h2>
       <button disabled={busy} onClick={() => void run(async () => {
         setDesktopTools(await Promise.all(['deskdive', 'freefall'].map(id =>
-          invoke<{ id: string; installed: boolean; doctorOk: boolean; doctorStatus: string; failedChecks: string[]; installHint: string }>('desktop_control_status', { id }))));
+          invoke<{ id: string; installed: boolean; doctorOk: boolean; doctorStatus: string | null; failedChecks: string[]; installHint: string }>('desktop_control_status', { id }))));
       })}>Check tools</button>
       <ul>{desktopTools.map(tool => <li key={tool.id}>{tool.id} · {tool.installed
         ? tool.id === 'deskdive' ? (tool.doctorStatus === 'ok' ? 'Doctor passed' : tool.doctorStatus === 'issues' ? `Doctor issues (${tool.failedChecks.length})` : 'Doctor unknown') : 'Installed'

@@ -1051,7 +1051,12 @@ pub fn providers_remove_custom(
 }
 
 #[tauri::command]
-pub fn providers_test(
+pub async fn providers_test(app: tauri::AppHandle, id: String) -> Result<ProviderProbeResult, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || providers_test_blocking(app.state::<ProvidersLock>(), app.state::<SecretVaultLock>(), id)).await
+}
+
+fn providers_test_blocking(
     lock: State<'_, ProvidersLock>,
     vault_lock: State<'_, SecretVaultLock>,
     id: String,
@@ -1346,7 +1351,12 @@ fn fetch_models_for_provider(cfg: &ProviderConfig, secret: Option<&str>) -> Resu
 }
 
 #[tauri::command]
-pub fn providers_fetch_models(
+pub async fn providers_fetch_models(app: tauri::AppHandle, provider_id: Option<String>) -> Result<Vec<RemoteModelItem>, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || providers_fetch_models_blocking(app.state::<ProvidersLock>(), provider_id)).await
+}
+
+fn providers_fetch_models_blocking(
     lock: State<'_, ProvidersLock>,
     provider_id: Option<String>,
 ) -> Result<Vec<RemoteModelItem>, String> {

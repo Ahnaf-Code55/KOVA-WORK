@@ -1,6 +1,6 @@
-use crate::checkpoint::{checkpoint_save, CheckpointInfo};
+use crate::checkpoint::{checkpoint_save_blocking, CheckpointInfo};
 use crate::harness::{
-    harness_handoff_write, harness_lease_claim, harness_verify, harness_worktree_create,
+    harness_handoff_write, harness_lease_claim, harness_verify_blocking, harness_worktree_create_blocking,
     HandoffPacket, HarnessLock, VerifyReport, WorktreeInfo,
 };
 use crate::util::{hive_root, read_json_capped, require_json_object, write_json_atomic};
@@ -231,7 +231,24 @@ fn evaluate_retry_stop(
 /// model-router escalation into a structured retry handoff packet.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub fn runner_retry_plan(
+pub async fn runner_retry_plan(
+    prompt: String,
+    domain: Option<String>,
+    agent_id: String,
+    attempt: u32,
+    max_attempts: Option<u32>,
+    used_turns: i64,
+    used_minutes: f64,
+    used_cost_usd: f64,
+    last_error: Option<String>,
+    repo_cwd: Option<String>,
+    include_diagnostics: Option<bool>,
+) -> Result<RunnerRetryPlan, String> {
+    crate::util::run_blocking(move || runner_retry_plan_blocking(prompt, domain, agent_id, attempt, max_attempts, used_turns, used_minutes, used_cost_usd, last_error, repo_cwd, include_diagnostics)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn runner_retry_plan_blocking(
     prompt: String,
     domain: Option<String>,
     agent_id: String,
@@ -258,7 +275,7 @@ pub fn runner_retry_plan(
     if include_diagnostics.unwrap_or(false) && diagnostics.is_empty() {
         if let Some(ref cwd) = repo_cwd {
             if let Ok(report) =
-                crate::lsp_diag::harness_lsp_diagnostics(Some(cwd.clone()), None, None, None)
+                crate::lsp_diag::harness_lsp_diagnostics_blocking(Some(cwd.clone()), None, None, None)
             {
                 diagnostics = report.diagnostics;
             }
@@ -448,7 +465,40 @@ pub struct RunnerRetryStepResult {
 /// 5) Record breaker outcome and emit SSE progress events.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub fn runner_retry_step(
+pub async fn runner_retry_step(
+    app: tauri::AppHandle,
+    task_id: String,
+    agent_id: String,
+    prompt: String,
+    domain: Option<String>,
+    repo_cwd: Option<String>,
+    attempt: u32,
+    max_attempts: Option<u32>,
+    used_turns: i64,
+    used_minutes: f64,
+    used_cost_usd: f64,
+    last_error: Option<String>,
+) -> Result<RunnerRetryStepResult, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || runner_retry_step_blocking(
+        app.state::<HarnessLock>(),
+        app.state::<crate::agent_store::AgentStoreState>(),
+        task_id,
+        agent_id,
+        prompt,
+        domain,
+        repo_cwd,
+        attempt,
+        max_attempts,
+        used_turns,
+        used_minutes,
+        used_cost_usd,
+        last_error,
+    )).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn runner_retry_step_blocking(
     lock: State<'_, HarnessLock>,
     _store: State<'_, crate::agent_store::AgentStoreState>,
     task_id: String,
@@ -515,7 +565,7 @@ pub fn runner_retry_step(
         .get(&task_id)
         .map(|t| (t.used_turns, t.used_minutes, t.used_cost_usd))
         .unwrap_or((0, 0.0, 0.0));
-    let plan = runner_retry_plan(
+    let plan = runner_retry_plan_blocking(
         prompt.clone(),
         domain.clone(),
         agent_id.clone(),
@@ -559,7 +609,7 @@ pub fn runner_retry_step(
     }
 
     let checkpoint = if let Some(ref cwd) = repo_cwd {
-        let cp = checkpoint_save(
+        let cp = checkpoint_save_blocking(
             Some(format!("retry-{task_id}-a{}", plan.attempt)),
             Some(cwd.clone()),
         )?;
@@ -580,7 +630,7 @@ pub fn runner_retry_step(
     };
 
     let verify_report = if repo_cwd.is_some() {
-        let report = harness_verify(lock, repo_cwd)?;
+        let report = harness_verify_blocking(lock, repo_cwd)?;
         crate::events::publish(
             "retry_verify",
             &agent_id,
@@ -681,7 +731,26 @@ pub fn runner_retry_step(
 /// Closed-loop task start:
 /// 1) Save rollback checkpoint  2) Create isolated git worktree  3) Claim file lease  4) Audit log.
 #[tauri::command]
-pub fn runner_start_task(
+pub async fn runner_start_task(
+    app: tauri::AppHandle,
+    task_id: String,
+    agent_id: String,
+    repo_cwd: String,
+    patterns: Vec<String>,
+    label: Option<String>,
+) -> Result<RunnerStartResult, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || runner_start_task_blocking(
+        app.state::<HarnessLock>(),
+        task_id,
+        agent_id,
+        repo_cwd,
+        patterns,
+        label,
+    )).await
+}
+
+pub fn runner_start_task_blocking(
     lock: State<'_, HarnessLock>,
     task_id: String,
     agent_id: String,
@@ -689,11 +758,11 @@ pub fn runner_start_task(
     patterns: Vec<String>,
     label: Option<String>,
 ) -> Result<RunnerStartResult, String> {
-    let checkpoint = checkpoint_save(
+    let checkpoint = checkpoint_save_blocking(
         label.or_else(|| Some(format!("pre-{task_id}"))),
         Some(repo_cwd.clone()),
     )?;
-    let worktree = harness_worktree_create(task_id.clone(), Some(repo_cwd))?;
+    let worktree = harness_worktree_create_blocking(task_id.clone(), Some(repo_cwd))?;
     let leases = harness_lease_claim(lock, task_id.clone(), agent_id.clone(), patterns)?;
     crate::audit::record_event(
         "runner",
@@ -718,7 +787,31 @@ pub fn runner_start_task(
 /// 1) Run trusted verification gate  2) Write typed handoff packet  3) Audit log.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub fn runner_finish_task(
+pub async fn runner_finish_task(
+    app: tauri::AppHandle,
+    task_id: String,
+    agent_id: String,
+    to_agent: String,
+    goal: String,
+    repo_cwd: String,
+    files_changed: Vec<String>,
+    next_step: String,
+) -> Result<RunnerFinishResult, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || runner_finish_task_blocking(
+        app.state::<HarnessLock>(),
+        task_id,
+        agent_id,
+        to_agent,
+        goal,
+        repo_cwd,
+        files_changed,
+        next_step,
+    )).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn runner_finish_task_blocking(
     lock: State<'_, HarnessLock>,
     task_id: String,
     agent_id: String,
@@ -728,7 +821,7 @@ pub fn runner_finish_task(
     files_changed: Vec<String>,
     next_step: String,
 ) -> Result<RunnerFinishResult, String> {
-    let report = harness_verify(lock.clone(), Some(repo_cwd))?;
+    let report = harness_verify_blocking(lock.clone(), Some(repo_cwd))?;
     let verify_status = if report.ok { "passed" } else { "failed" }.to_string();
     let handoff = harness_handoff_write(
         lock,
