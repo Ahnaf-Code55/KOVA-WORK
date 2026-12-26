@@ -166,3 +166,36 @@ Evidence: `automations/evidence/v0.8.15-launch-readiness.json`, GitHub Release [
 | Dependency audit | `npm audit` (root, `frontend-upgrade`, `relay`) | **PASS** (`0/0/0`) | — | — | Zero info/low/moderate/high/critical advisories across all 3 lockfiles. |
 | Rust & Windows CI | PRs `#241`, `#242`, `#244`, `#245` | **PASS** | **PASS** | NOT RUN | Both `cargo-check (ubuntu-latest)` and `cargo-check (windows-latest)` green on `main`. |
 | Manual GUI sweep & `v1.0` sign-off | Packaged desktop launch/theme/keyboard + 4 teammate `GO` comments | **PENDING** | **PASS** (prior Saif wave `52/54`, `GO` posted) | **PENDING** | `v1.0` tag remains held until all 4 teammates sign `GO — <OS> @ <commit>`. |
+
+## v0.9.0 (v2 hotfix) verification — Linux automated pass (`4036a624e`, 2026-12-27)
+
+Linux automated/CLI verification for `#267`. Packaged installer smoke, live Windows GUI checks, and
+manual desktop interactions were not available on this host and are marked `NOT RUN` — do not treat
+this section as release sign-off.
+
+| Area | Check | Linux | Windows | Notes |
+| --- | --- | --- | --- | --- |
+| Rust tests & lint | `cargo test` + `cargo clippy --all-targets --no-deps -- -D warnings` | **PASS** | NOT RUN (CI covers `cargo-check`) | `267 passed; 0 failed` (lib) + `3 passed` (`ox-ctx`); clippy clean. Includes #273 fallback/browser-discovery tests and #278 incomplete-stream fixtures. |
+| Frontend tests & build | `npm --prefix frontend-upgrade test` + `run build` | **PASS** | NOT RUN | `321 passed; 0 failed`; `tsc --noEmit && vite build` succeeded. |
+| Missing API key / breaker | Fast actionable error, **Open Settings** routes to Vault/Models, breaker not tripped | NOT RUN (live GUI) | NOT RUN | Covered by unit tests; live click-through pending desktop QA host. |
+| `@web` DuckDuckGo HTTP 202 | Fallback to Wikipedia/GitHub (or Brave/Tavily/Exa with key) and loop brake | **PASS** (unit fixtures) | NOT RUN | #273: parser/fallback tests pass; loop brake stops immediately when all backends fail. Live `@web` turn pending. |
+| Inline **Reset breaker & retry** | Works on an open breaker | NOT RUN (live GUI) | NOT RUN | Pending desktop QA host. |
+| Chromium Companion | Loads in Chrome/Edge, Live control off, 401 pauses polling, `dom_action` miss returns `ok:false`, pairing badge | NOT RUN | NOT RUN | Pending browser/desktop QA host. |
+| `/compact`, mid-thread edit/revert, Governor Smart Model Router | Load/save cleanly | NOT RUN (live GUI) | NOT RUN | Governor preview screenshots captured in #269; live Tauri IPC pending. |
+| Packaged installers | Clean launch, Vault save, chat turn, shutdown | NOT RUN | NOT RUN | Pending packaged release QA host; `v0.9.0` tag remains held. |
+
+### Command log (Linux, `origin/main` + #273/#278 branches, 2026-12-27)
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml
+test result: ok. 267 passed; 0 failed (lib) + 3 passed; 0 failed (ox-ctx)
+
+$ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --no-deps -- -D warnings
+Finished (0 warnings)
+
+$ npm --prefix frontend-upgrade test
+tests 321 / pass 321 / fail 0
+
+$ npm --prefix frontend-upgrade run build
+✓ built in 10.71s
+```
