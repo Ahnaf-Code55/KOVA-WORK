@@ -5,6 +5,7 @@ Safe, reproducible harnesses for the DeskDive / FreeFall recipes in [`docs/DESKT
 | File | Platform | What it does |
 | --- | --- | --- |
 | `desktop-fixture.ps1` | Windows (PowerShell + WinForms) | Launches a controlled **KOVA DeskDive Fixture** window with a TextBox and mirrors its text to a temp state file every 200 ms. |
+| `deskdive-doctor-verify.py` | Windows | Asserts `deskdive doctor --json` reports `status: ok` with 6/6 checks healthy, and proves the `status: issues` badge data path (failed-check names surfaced) via a simulated report. Writes sanitized JSON. Regression guard for #294. |
 | `deskdive-recipe-test.py` | Windows | Drives the fixture through DeskDive's MCP stdio server (`desktop_observe`, `desktop_act` key + text, `overlay_annotate`, `session_status`, `session_stop`). Aborts unless the fixture is focused, verifies typed marker in state file + fail-closed confirmation under `--headless`; prints sanitized JSON. Never saves/prints screenshots. |
 | `deskdive-kova-live.mjs` | Windows | Live walkthrough of a running KOVA AGENT debug window (Vite dev page + WebView2 CDP): requires exact active window title `KOVA AGENT`, clicks each top-nav screen via DeskDive, re-observes and CDP-confirms the active `aria-current="page"` button. Strict guard; aborts on mismatched window/screen. |
 | `freefall-offline-demo.py` | Windows (FreeFall preview) | Starts the FreeFall bundled brain with `fake:demo` + `local` on a free loopback port, runs `freefall-windows.exe --fake --mode dry-run|guide --text hi`, checks exit 0 + `ok=true` + dry-run notice, stops brain. |
@@ -14,8 +15,11 @@ Safe, reproducible harnesses for the DeskDive / FreeFall recipes in [`docs/DESKT
 
 ```powershell
 # DeskDive v0.4.2 installed (e.g. %LOCALAPPDATA%\DeskDive\bin\deskdive.exe)
+python automations/desktop/deskdive-doctor-verify.py
+# Regression guard for #294: healthy doctor + Issues badge data path.
+# or: python automations/desktop/deskdive-doctor-verify.py --deskdive "C:\path\to\deskdive.exe" --report automations/desktop/evidence/issue294-doctor-verify.json
+
 python automations/desktop/deskdive-recipe-test.py
-# or: python automations/desktop/deskdive-recipe-test.py --deskdive "C:\path\to\deskdive.exe"
 
 # Live DeskDive walkthrough against KOVA (requires debug kova-agent + Vite dev server on 5173,
 # WebView2 remote debugging on 9222, and the KOVA window focused/idle):

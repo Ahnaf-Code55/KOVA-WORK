@@ -47,6 +47,11 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
+fn deskdive_in_local_appdata(local: &std::path::Path) -> Option<String> {
+    let candidate = local.join("DeskDive").join("bin").join("deskdive.exe");
+    candidate.is_file().then(|| candidate.to_string_lossy().into_owned())
+}
+
 fn install_hint_for(id: &str) -> String {
     if id == "deskdive" {
         if cfg!(windows) {
@@ -182,7 +187,13 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
         _ => return Err("unknown desktop control tool".to_string()),
     };
 
-    let found = find_in_path(bin);
+    let found = find_in_path(bin).or_else(|| {
+        if cfg!(windows) && id == "deskdive" {
+            std::env::var_os("LOCALAPPDATA").and_then(|local| deskdive_in_local_appdata(std::path::Path::new(&local)))
+        } else {
+            None
+        }
+    });
     let mut doctor_ok = false;
     let mut doctor_status = None;
     let mut doctor_issues = Vec::new();
@@ -243,6 +254,18 @@ fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locates_per_user_deskdive_install() {
+        let dir = std::env::temp_dir().join(format!("kova-deskdive-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(deskdive_in_local_appdata(&dir).is_none());
+        let exe = dir.join("DeskDive/bin/deskdive.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"test").unwrap();
+        assert_eq!(deskdive_in_local_appdata(&dir), Some(exe.to_string_lossy().into_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn discovery_requires_desktop_and_safety_tools_from_deskdive() {

@@ -61,6 +61,12 @@ Searchable by exact error message. Format per entry: **Symptom / Error** → **C
 - **Cause:** Older `prepare` copied fixture + tests together (fixed: `prepare` copies fixture only; `verify` overlays hidden tests after the model exits).
 - **Fix:** Always use the current runner: `python evals/run_evals.py self-check` (6/6 gate), `prepare` for a model attempt, `verify` afterwards. Automated sweep: `python evals/run_scoreboard.py --out evals/scoreboard/runs/<date>-weekly.json`.
 
+### 8. DeskDive installed per-user but not on PATH: KOVA shows "Not installed" / doctor never runs
+
+- **Symptom / Error:** DeskDive works (recipe test passes) but the KOVA desktop UI (Workbench → Computer, or Settings → Desktop control tools) shows `Not installed` and never runs `deskdive doctor`. `where deskdive` returns nothing.
+- **Cause:** The official per-user installer drops `deskdive.exe` at `%LOCALAPPDATA%\DeskDive\bin\` and does not add it to `PATH`, but the old `desktop_control_status` only searched `PATH`.
+- **Fix:** The backend now falls back to `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe` when PATH lookup fails (see `default_deskdive_path` in `src-tauri/src/desktop.rs`). If you install elsewhere, add the bin dir to PATH or set `DESKDIVE_EXE` and update the fallback. Regression guard: `automations/desktop/deskdive-doctor-verify.py` (also asserts the `status: issues` badge data path via a simulated report).
+
 ## @Ahnaf-Code55 — Linux/WebKit, git checkpoints, Windows & `ox-ctx`
 
 ### 1. Linux Wayland/WebKit renders blank, white, or crashes on launch

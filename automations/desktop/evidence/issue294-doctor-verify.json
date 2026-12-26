@@ -1,0 +1,32 @@
+{
+  "issue": 294,
+  "deskdive": "C:\\Users\\User\\AppData\\Local\\DeskDive\\bin\\deskdive.exe",
+  "checks": {
+    "liveDoctor": {
+      "runs": true,
+      "exitZero": true,
+      "error": null,
+      "status": "ok",
+      "failedChecks": [],
+      "checkCount": 6,
+      "expectedCheckCount": 6,
+      "healthy": true
+    },
+    "simulatedIssues": {
+      "status": "issues",
+      "failedChecks": [
+        "Input injection"
+      ],
+      "healthy": false,
+      "expected": {
+        "status": "issues",
+        "failedChecks": [
+          "Input injection"
+        ],
+        "healthy": false
+      }
+    }
+  },
+  "result": "PASS",
+  "summary": "live doctor healthy + Issues data path verified"
+}
