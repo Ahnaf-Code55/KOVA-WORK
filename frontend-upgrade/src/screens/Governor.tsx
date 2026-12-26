@@ -149,6 +149,7 @@ export default function Governor() {
   const [routerConfig, setRouterConfig] = useState<RouterConfig | null>(null);
   const [routerLoading, setRouterLoading] = useState(false);
   const [routerError, setRouterError] = useState('');
+  const [routerConfigError, setRouterConfigError] = useState('');
   const [savingRouter, setSavingRouter] = useState(false);
   const [routerEditMode, setRouterEditMode] = useState(false);
   const [editedRoutes, setEditedRoutes] = useState<RouteConfig[]>([]);
@@ -246,7 +247,7 @@ export default function Governor() {
     if (!available) return;
     const token = routerGate.current.next();
     setRouterLoading(true);
-    setRouterError('');
+    setRouterConfigError('');
     try {
       const res = await invoke<unknown>('router_config_read');
       if (!routerGate.current.isCurrent(token)) return;
@@ -255,7 +256,7 @@ export default function Governor() {
       setEditedRoutes(res.routes.map(r => ({ ...r })));
     } catch (reason) {
       if (!routerGate.current.isCurrent(token)) return;
-      setRouterError(String(reason));
+      setRouterConfigError(String(reason));
     } finally {
       if (routerGate.current.isCurrent(token)) setRouterLoading(false);
     }
@@ -481,7 +482,8 @@ export default function Governor() {
   async function saveRouterConfig() {
     if (!available || !routerConfig || savingRouter || !referencesReady) return;
     setSavingRouter(true);
-    setRouterError('');
+    setRouterConfigError('');
+    setRouterMessage('');
     try {
       const config: RouterConfig = {
         version: routerConfig.version,
@@ -499,7 +501,7 @@ export default function Governor() {
       setEditedRoutes(res.routes.map(r => ({ ...r })));
       setRouterMessage('Route config saved.');
     } catch (reason) {
-      setRouterError(String(reason));
+      setRouterConfigError(String(reason));
     } finally {
       setSavingRouter(false);
     }
@@ -911,12 +913,12 @@ export default function Governor() {
           <h2 id="gov-router-heading">Smart Model Router</h2>
           <span className="kova-ops-meta">{routerConfig ? routerConfig.routes.length : 0} routes</span>
         </div>
-        {routerError && <div className="ops-alert" role="alert">
-          <span>{routerError}</span>
-          {routerMessage && <span className="ops-success" role="status">{routerMessage}</span>}
+        {routerConfigError && <div className="ops-alert" role="alert">
+          <span>{routerConfigError}</span>
           <button type="button" className="ops-btn ops-btn--sm" onClick={() => void loadRouterConfig()} disabled={routerLoading}>Retry router</button>
         </div>}
-        {routerMessage && !routerError && <p className="ops-success" role="status">{routerMessage}</p>}
+        {routerError && <div className="ops-alert" role="alert"><span>{routerError}</span></div>}
+        {routerMessage && <p className="ops-success" role="status">{routerMessage}</p>}
         {routerLoading && !routerConfig ? <LoadingSkeleton label="Loading router config…" count={3} variant="card" />
           : routerConfig ? (
           <>
@@ -1073,7 +1075,7 @@ export default function Governor() {
           <h2 id="gov-router-health-heading">Router health stats</h2>
           <span className="kova-ops-meta">
             <button type="button" className="ops-btn ops-btn--sm" disabled={!available || routeHealthLoading} onClick={() => void loadRouteHealth()}>
-              {routeHealthLoading ? 'Refreshing.' : 'Refresh'}
+              {routeHealthLoading ? 'Refreshing…' : 'Refresh'}
             </button>
           </span>
         </div>
