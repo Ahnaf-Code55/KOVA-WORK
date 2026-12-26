@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { LoadingSkeleton } from '../../UiStates';
+import ConnectProviderModal from '../../components/ConnectProviderModal';
+import { PROVIDERS_CHANGED_EVENT } from '../../connectProviderLogic';
 import {
   PREVIEW_PROVIDERS,
   groupProviders,
@@ -26,6 +28,7 @@ export default function SettingsProvidersPanel() {
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [probeNotes, setProbeNotes] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [showAdd, setShowAdd] = useState(false);
+  const [showQuickConnect, setShowQuickConnect] = useState(false);
 
   const [newId, setNewId] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -69,6 +72,7 @@ export default function SettingsProvidersPanel() {
       const updated = await invoke<ProviderStatus>('providers_set_api_key', { id, apiKey: value });
       replaceProvider(updated);
       setKeyDrafts((prev) => ({ ...prev, [id]: '' }));
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT, { detail: { id: updated.id } }));
       setNotice(`Saved API key for ${updated.label} to OS Keychain / Vault`);
     } catch (reason) {
       setError(String(reason));
@@ -282,6 +286,9 @@ export default function SettingsProvidersPanel() {
           <p>Use existing CLI subscriptions, Vault-backed API keys, OAuth CLIs, or zero-key local servers</p>
         </div>
         <div className="sp-control-inline">
+          <button type="button" className="sp-btn" onClick={() => setShowQuickConnect(true)}>
+            Quick connect
+          </button>
           {available && (
             <>
               <button type="button" className="sp-btn" onClick={() => setShowAdd((v) => !v)}>
@@ -387,6 +394,11 @@ export default function SettingsProvidersPanel() {
           )}
         </>
       )}
+      <ConnectProviderModal
+        open={showQuickConnect}
+        onClose={() => setShowQuickConnect(false)}
+        onConnected={replaceProvider}
+      />
     </section>
   );
 }

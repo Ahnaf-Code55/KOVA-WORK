@@ -33,6 +33,7 @@ import KovaWorkbench from './KovaWorkbench';
 import { WORKBENCH_LAUNCHER_ITEMS, type WorkbenchView, type WorkbenchWidthMode } from './workbenchLogic';
 import FloatingAgent from './FloatingAgent';
 import ShortcutsHelp from './ShortcutsHelp';
+import ConnectProviderModal from './components/ConnectProviderModal';
 import { isShortcutsHelpTrigger } from './shortcuts';
 import { safeGetItem, safeSetItem } from './storage';
 import { DEFAULT_LAST_MODEL, loadLastModel, saveLastModel, type CliProviderId, type LastModelSelection } from './lastModel';
@@ -333,6 +334,8 @@ function App() {
   const [paletteOpen,setPaletteOpen] = useState(false);
   const [paletteStatus,setPaletteStatus] = useState('');
   const [shortcutsOpen,setShortcutsOpen] = useState(false);
+  const [connectOpen,setConnectOpen] = useState(false);
+  const [connectQuery,setConnectQuery] = useState('');
   const [wizardOpen,setWizardOpen] = useState(false);
   const [refreshTick,setRefreshTick] = useState(0);
 
@@ -877,6 +880,7 @@ function App() {
           onCompactSession={() => setHomeCompactSignal(s => s + 1)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onOpenPalette={() => setPaletteOpen(true)}
+          onOpenConnect={q => { setConnectQuery(q ?? ''); setConnectOpen(true); }}
         />}
       </div>
     </main>
@@ -884,6 +888,7 @@ function App() {
 
     </div>
     <ShortcutsHelp open={shortcutsOpen} onClose={()=>setShortcutsOpen(false)} />
+    <ConnectProviderModal open={connectOpen} initialQuery={connectQuery} onClose={()=>setConnectOpen(false)} />
     <ToastCenter />
     <FirstRunWizard open={wizardOpen} onClose={()=>setWizardOpen(false)} onComplete={()=>setWizardOpen(false)} />
     <CommandPalette
