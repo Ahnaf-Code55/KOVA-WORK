@@ -27,7 +27,11 @@ pub struct GitDiffSummary {
 
 /// Safe read-only git status + diff for the Live Diff tab in the Output drawer.
 #[tauri::command]
-pub fn git_diff_summary(cwd: Option<String>) -> Result<GitDiffSummary, String> {
+pub async fn git_diff_summary(cwd: Option<String>) -> Result<GitDiffSummary, String> {
+    crate::util::run_blocking(move || git_diff_summary_blocking(cwd)).await
+}
+
+fn git_diff_summary_blocking(cwd: Option<String>) -> Result<GitDiffSummary, String> {
     let dir = if let Some(ref raw) = cwd {
         let p = PathBuf::from(raw.trim());
         if p.is_dir() {

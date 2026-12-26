@@ -171,7 +171,11 @@ fn deskdive_healthy(exit_ok: bool, status: Option<&str>, issues: &[String]) -> b
 /// Checks whether `deskdive` or `freefall` is installed on PATH and (for
 /// `deskdive`) runs the read-only `deskdive doctor --json` diagnostic.
 #[tauri::command]
-pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
+pub async fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
+    crate::util::run_blocking(move || desktop_control_status_blocking(id)).await
+}
+
+fn desktop_control_status_blocking(id: String) -> Result<DesktopToolStatus, String> {
     let bin = match id.as_str() {
         "deskdive" => "deskdive",
         "freefall" => "freefall",

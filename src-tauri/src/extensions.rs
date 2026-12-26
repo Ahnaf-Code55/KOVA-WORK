@@ -1289,7 +1289,12 @@ pub fn mcp_server_remove(
 }
 
 #[tauri::command]
-pub fn mcp_server_tools(
+pub async fn mcp_server_tools(app: tauri::AppHandle, id: String) -> Result<Vec<McpToolMeta>, String> {
+    use tauri::Manager;
+    crate::util::run_blocking(move || mcp_server_tools_blocking(app.state::<ExtensionsLock>(), id)).await
+}
+
+fn mcp_server_tools_blocking(
     lock: State<'_, ExtensionsLock>,
     id: String,
 ) -> Result<Vec<McpToolMeta>, String> {
@@ -1745,7 +1750,11 @@ fn parse_registry_servers(root: &Value) -> Vec<RegistryServerItem> {
 
 /// Searches the official Model Context Protocol Registry (thousands of live servers).
 #[tauri::command]
-pub fn mcp_registry_search(query: String, limit: Option<usize>) -> Result<Vec<RegistryServerItem>, String> {
+pub async fn mcp_registry_search(query: String, limit: Option<usize>) -> Result<Vec<RegistryServerItem>, String> {
+    crate::util::run_blocking(move || mcp_registry_search_blocking(query, limit)).await
+}
+
+fn mcp_registry_search_blocking(query: String, limit: Option<usize>) -> Result<Vec<RegistryServerItem>, String> {
     let q = query.trim();
     let cap = limit.unwrap_or(24).clamp(1, 50);
     let url = if q.is_empty() {

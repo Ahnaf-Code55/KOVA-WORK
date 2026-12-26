@@ -271,3 +271,8 @@ export function formatAgentRunUsage(usage: AgentRunUsage): string {
   const tokens = `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out · ${usage.totalTokens.toLocaleString()} total tokens`;
   return usage.costUsd === null ? tokens : `${tokens} · $${usage.costUsd.toFixed(4)}`;
 }
+
+/** Back off idle polling while keeping active streams responsive. */
+export function runPollDelay(unchangedPolls: number): number {
+  return unchangedPolls >= 3 ? 1000 : 400;
+}

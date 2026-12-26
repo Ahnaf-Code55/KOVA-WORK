@@ -164,3 +164,10 @@ test('HomeComposer wires direct-run IPC with camelCase keys and race guards', ()
   assert.match(composerSource, /parseAgentRunRoutes/);
   assert.match(composerSource, /onNavigate\('Recent'\)/);
 });
+
+test('polling backs off only after repeated unchanged snapshots', async () => {
+  const { runPollDelay } = await import('../src/agentRun.ts');
+  assert.equal(runPollDelay(0), 400);
+  assert.equal(runPollDelay(2), 400);
+  assert.equal(runPollDelay(3), 1000);
+});
