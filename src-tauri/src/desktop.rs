@@ -19,10 +19,10 @@ pub struct DesktopToolStatus {
     /// Failed diagnostic checks / actionable guidance surfaced to the UI.
     pub doctor_issues: Vec<String>,
     pub doctor_summary: Option<String>,
-    /// Whether DeskDive MCP tools are actually discovered/enabled in the
-    /// active KOVA run (via `extensions::discover_enabled_mcp_tools`), not
-    /// merely self-reported by the doctor.
-    pub mcp_available: bool,
+    /// Whether DeskDive MCP tools are discovered among globally enabled MCP
+    /// servers (`extensions::discover_enabled_mcp_tools`). This is global
+    /// discovery state, NOT proof that the selected run mounted those tools.
+    pub mcp_discovered: bool,
     /// True only when installed + healthy diagnostic + MCP tools actually
     /// available in the active run.
     pub usable: bool,
@@ -145,6 +145,15 @@ fn parse_deskdive_doctor(raw: &str) -> (Option<String>, Vec<String>) {
     (status, issues)
 }
 
+/// Returns true only when the intended DeskDive server (server id containing
+/// "deskdive") is discovered with at least one tool. A FreeFall-only or
+/// unrelated matching server does not count.
+pub(crate) fn deskdive_mcp_discovered(mounted: &[crate::extensions::MountedMcpTool]) -> bool {
+    mounted
+        .iter()
+        .any(|t| t.server_id.to_ascii_lowercase().contains("deskdive") && !t.tool_name.trim().is_empty())
+}
+
 /// Determines whether a DeskDive diagnostic is healthy. A recognized healthy
 /// status is REQUIRED (no implicit pass on missing status), and there must be
 /// no failed checks.
@@ -202,21 +211,18 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
         doctor_ok = found.is_some();
     }
 
-    // MCP tool availability is determined from the ACTIVE KOVA run's enabled
-    // MCP discovery, not from the doctor's self-report.
-    let mcp_available = if id == "deskdive" && found.is_some() {
-        crate::extensions::discover_enabled_mcp_tools(1000)
-            .iter()
-            .any(|t| {
-                let sid = t.server_id.to_ascii_lowercase();
-                let fnn = t.fn_name.to_ascii_lowercase();
-                sid.contains("deskdive") || sid.contains("freefall") || fnn.contains("deskdive")
-            })
+    // MCP tool availability is determined from globally enabled MCP server
+    // discovery (extensions::discover_enabled_mcp_tools), NOT from the
+    // doctor's self-report. This is global discovery state and does not prove
+    // the selected KOVA run mounted those tools.
+    let mcp_discovered = if id == "deskdive" && found.is_some() {
+        let mounted = crate::extensions::discover_enabled_mcp_tools(1000);
+        deskdive_mcp_discovered(&mounted)
     } else {
         found.is_some()
     };
 
-    let usable = found.is_some() && (id != "deskdive" || (doctor_ok && mcp_available));
+    let usable = found.is_some() && (id != "deskdive" || (doctor_ok && mcp_discovered));
 
     Ok(DesktopToolStatus {
         id: id.clone(),
@@ -226,7 +232,7 @@ pub fn desktop_control_status(id: String) -> Result<DesktopToolStatus, String> {
         doctor_status,
         doctor_issues,
         doctor_summary,
-        mcp_available,
+        mcp_discovered,
         usable,
         install_hint: install_hint_for(&id),
     })

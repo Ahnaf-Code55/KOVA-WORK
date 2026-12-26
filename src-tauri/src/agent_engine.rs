@@ -4823,6 +4823,13 @@ fn record_event_seq(slot: Option<&AtomicI64>, seq: i64) {
 
 fn friendly_http_error(code: i32, stderr: &str) -> String {
     if code == 28 {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("connect") {
+            return "Model turn timed out connecting to the provider (10s). Check your network or endpoint URL.".into();
+        }
+        if lower.contains("speed") || lower.contains("stalled") {
+            return "Model turn stalled: no data received for 20s. Retry or switch models.".into();
+        }
         return format!("Model turn timed out after {HTTP_TURN_TIMEOUT_SECS}s");
     }
     let trimmed = stderr.trim();
