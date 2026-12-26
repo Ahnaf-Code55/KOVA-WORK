@@ -257,12 +257,14 @@ mod tests {
 
     #[test]
     fn locates_per_user_deskdive_install() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(deskdive_in_local_appdata(dir.path()).is_none());
-        let exe = dir.path().join("DeskDive/bin/deskdive.exe");
+        let dir = std::env::temp_dir().join(format!("kova-deskdive-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(deskdive_in_local_appdata(&dir).is_none());
+        let exe = dir.join("DeskDive/bin/deskdive.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"test").unwrap();
-        assert_eq!(deskdive_in_local_appdata(dir.path()), Some(exe.to_string_lossy().into_owned()));
+        assert_eq!(deskdive_in_local_appdata(&dir), Some(exe.to_string_lossy().into_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
